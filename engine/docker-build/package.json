@@ -1,0 +1,16 @@
+{
+  "name": "docker-build-engine",
+  "version": "1.0.0",
+  "description": "Reusable Docker image build command engine for OpsPilot",
+  "main": "src/docker.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "opspilot",
+    "docker",
+    "devops",
+    "build-engine"
+  ],
+  "license": "ISC"
+}

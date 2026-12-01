@@ -1,0 +1,11 @@
+{
+  "name": "image-lifecycle-engine",
+  "version": "1.0.0",
+  "description": "Coordinates Docker image building and inspection for OpsPilot",
+  "main": "src/lifecycle.js",
+  "scripts": {
+    "test": "node --test",
+    "run": "node src/cli.js"
+  },
+  "license": "ISC"
+}

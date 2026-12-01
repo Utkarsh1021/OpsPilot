@@ -1,0 +1,15 @@
+{
+  "name": "image-management-engine",
+  "version": "1.0.0",
+  "description": "Docker image inventory and inspection engine for OpsPilot",
+  "main": "src/images.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "opspilot",
+    "docker",
+    "image-management"
+  ],
+  "license": "ISC"
+}

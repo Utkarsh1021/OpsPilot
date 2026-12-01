@@ -217,7 +217,8 @@ function validateProjectConfig(configPath) {
             valid: true,
             project: config.metadata.name,
             slug: config.metadata.slug,
-            runtime: spec.runtime.language
+            runtime: spec.runtime.language,
+            config
         };
 }
 

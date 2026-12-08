@@ -1,0 +1,15 @@
+{
+  "name": "opspilot-platform-worker",
+  "version": "1.0.0",
+  "description": "Dedicated background worker for OpsPilot infrastructure, build, and deployment jobs",
+  "main": "src/worker.js",
+  "scripts": {
+    "start": "node src/worker.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "pg": "^8.14.1"
+  },
+  "license": "ISC"
+}

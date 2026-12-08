@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opspilot-platform-postgres
+  namespace: opspilot-platform
+spec:
+  serviceName: opspilot-platform-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opspilot-platform-postgres
+  template:
+    metadata:
+      labels:
+        app: opspilot-platform-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: opspilot-platform-credentials
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opspilot-platform-postgres
+  namespace: opspilot-platform
+spec:
+  clusterIP: None
+  selector:
+    app: opspilot-platform-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

@@ -1,0 +1,36 @@
+# Production override for AWS EC2 deployment:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+
+services:
+  postgres:
+    security_opt:
+      - no-new-privileges:true
+    ports: !reset []
+
+  api:
+    security_opt:
+      - no-new-privileges:true
+    ports: !reset []
+    environment:
+      NODE_ENV: production
+      ALLOW_SELF_REGISTRATION: ${ALLOW_SELF_REGISTRATION:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN to your HTTPS domain in .env}
+
+  worker:
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  frontend:
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${OPSPILOT_WEB_PORT:-5173}:8080"
+
+  prometheus:
+    ports: !reset []
+
+  grafana:
+    ports: !reset []

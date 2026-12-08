@@ -1,0 +1,37 @@
+api:
+  replicaCount: 2
+  image:
+    repository: opspilot-platform-api
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 4000
+
+frontend:
+  replicaCount: 2
+  image:
+    repository: opspilot-platform-frontend
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 80
+
+worker:
+  replicaCount: 1
+  image:
+    repository: opspilot-platform-worker
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+
+ingress:
+  enabled: false
+  className: nginx
+  host: opspilot.local
+
+existingSecret: opspilot-platform-credentials
+database:
+  host: opspilot-platform-postgres
+  port: 5432
+  name: opspilot_platform

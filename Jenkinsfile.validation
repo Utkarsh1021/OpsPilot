@@ -3,51 +3,48 @@ pipeline {
 
     options {
         disableConcurrentBuilds()
-        timeout(time: 10, unit: 'MINUTES')
+        timeout(time: 15, unit: 'MINUTES')
         timestamps()
     }
 
     stages {
         stage('Verify Repository Checkout') {
             steps {
-                echo 'Verifying OpsPilot feature branch checkout...'
+                echo 'Verifying OpsPilot repository checkout...'
 
                 sh '''
                     set -eu
                     test -f Jenkinsfile.validation
                     test -f configs/schemas/project.schema.json
+                    test -f database/migrations/001_initial_schema.sql
                     test -f engine/project-config/package.json
-                    test -f engine/project-config/package-lock.json
                     test -f engine/docker-build/package.json
                     test -f engine/image-management/package.json
                     test -f engine/image-lifecycle/package.json
-
-                    test -f engine/docker-build/tests/build.test.js
-                    test -f engine/image-management/tests/images.test.js
-                    test -f engine/image-lifecycle/tests/lifecycle.test.js
-                    test -f engine/image-lifecycle/tests/cli.test.js
+                    test -f engine/deployment/health/package.json
+                    test -f engine/deployment/docker-compose/package.json
+                    test -f engine/deployment/rollback/package.json
+                    test -f engine/deployment/orchestrator/package.json
+                    test -f services/api/package.json
+                    test -f services/worker/package.json
+                    test -f apps/frontend/package.json
+                    test -f engine/project-config/package-lock.json
+                    test -f services/api/package-lock.json
+                    test -f services/worker/package-lock.json
+                    test -f apps/frontend/package-lock.json
 
                     node --version
                     npm --version
-
                     echo "Repository checkout verified."
                 '''
             }
         }
 
-        stage('Install Project Config Dependencies') {
+        stage('Install & Validate Project Config Engine') {
             steps {
                 sh '''
                     set -eu
                     npm ci --prefix engine/project-config
-                '''
-            }
-        }
-
-        stage('Run Configuration Tests') {
-            steps {
-                sh '''
-                    set -eu
                     npm --prefix engine/project-config test
                 '''
             }
@@ -56,76 +53,119 @@ pipeline {
         stage('Validate All Project Configurations') {
             steps {
                 echo 'Discovering and validating all project configurations...'
-
                 sh '''
                     set -eu
-
                     config_count=0
-
                     for config in configs/projects/*.yaml; do
                         if [ -f "$config" ]; then
                             config_count=$((config_count + 1))
-
-                            echo ""
-                            echo "========================================"
                             echo "Validating: $config"
-                            echo "========================================"
-
                             npm --prefix engine/project-config run validate -- "$config"
                         fi
                     done
-
                     if [ "$config_count" -eq 0 ]; then
                         echo "ERROR: No project YAML configurations found."
                         exit 1
                     fi
-
-                    echo ""
-                    echo "Successfully validated $config_count project configuration(s)."
                 '''
             }
         }
-        stage('Test Docker Build Engine') {
-            steps {
-                echo 'Running Docker Build Engine tests...'
 
+        stage('Test Image & Deployment Engines') {
+            steps {
                 sh '''
                     set -eu
                     npm --prefix engine/docker-build test
-                '''
-            }
-        }
-        stage('Test Image Management Engine') {
-            steps {
-                echo 'Running Image Management Engine tests...'
-
-                sh '''
-                    set -eu
                     npm --prefix engine/image-management test
+                    npm --prefix engine/image-lifecycle test
+                    npm --prefix engine/deployment/health test
+                    npm --prefix engine/deployment/docker-compose test
+                    npm --prefix engine/deployment/rollback test
+                    npm --prefix engine/deployment/orchestrator test
                 '''
             }
         }
-        stage('Test Image Lifecycle Engine') {
-            steps {
-                echo 'Running Image Lifecycle Engine tests...'
 
+        stage('Install, Audit & Test Platform API & Worker') {
+            steps {
                 sh '''
                     set -eu
-                    npm --prefix engine/image-lifecycle test
+                    npm ci --prefix services/api
+                    npm ci --prefix services/worker
+                    npm --prefix services/api audit --omit=dev --audit-level=high
+                    npm --prefix services/worker audit --omit=dev --audit-level=high
+                    npm --prefix services/api test
+                    npm --prefix services/worker test
                 '''
             }
         }
 
+        stage('Typecheck & Build Frontend Dashboard') {
+            steps {
+                sh '''
+                    set -eu
+                    npm ci --prefix apps/frontend
+                    npm --prefix apps/frontend run lint
+                    npm --prefix apps/frontend run build
+                '''
+            }
+        }
+
+        stage('Validate Docker Compose & Kubernetes Manifests') {
+            steps {
+                sh '''
+                    set -eu
+                    echo "Checking required tools..."
+                    command -v docker
+                    command -v kubectl
+                    echo "Validating Docker Compose configuration..."
+                    docker compose --env-file .env.example config --quiet
+
+                    echo "Validating Kubernetes manifests..."
+                    kubectl kustomize infrastructure/kubernetes/taskflow >/dev/null
+                    kubectl kustomize infrastructure/kubernetes/monitoring >/dev/null
+                    kubectl kustomize infrastructure/kubernetes/opspilot-platform >/dev/null
+
+                    echo "Docker Compose and Kubernetes validation passed."
+                '''
+            }
+        }
+        stage('Build Platform Docker Images') {
+            steps {
+                sh '''
+                    set -eu
+                    command -v docker
+
+                    docker build -f services/api/Dockerfile \
+                        -t opspilot-platform-api:ci .
+
+                    docker build -f services/worker/Dockerfile \
+                        -t opspilot-platform-worker:ci .
+
+                    docker build -f apps/frontend/Dockerfile \
+                        -t opspilot-platform-frontend:ci .
+                '''
+            }
+        }
+
+        stage('Adapter Verification') {
+            steps {
+                sh '''
+                    set -eu
+                    test -f tests/integration/verify-adapters.js
+                    node tests/integration/verify-adapters.js
+                '''
+            }
+        }
     }
+
     post {
         success {
-            echo 'OpsPilot feature validation completed successfully.'
+            echo 'OpsPilot platform validation pipeline completed successfully.'
         }
-
         failure {
-            echo 'OpsPilot feature validation failed. Review the stage logs.'
+            echo 'OpsPilot platform validation pipeline failed. Review the stage logs.'
         }
-
         always {
             echo 'Validation pipeline finished.'
         }

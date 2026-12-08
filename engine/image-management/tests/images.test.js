@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 
 const {
     listOpsPilotImages,
-    inspectOpsPilotImage
+    inspectOpsPilotImage,
+    cleanupUnusedOpsPilotImages
 } = require('../src/images');
 
 function createMockExecFile(stdout, error = null) {
@@ -120,4 +121,97 @@ test('propagates Docker CLI errors', async () => {
         listOpsPilotImages({ execFileImpl: mock }),
         /Docker daemon unavailable/
     );
+});
+
+test('cleanupUnusedOpsPilotImages preserves running and protected images', async () => {
+    const calls = [];
+    const execFileImpl = (cmd, args, opts, cb) => {
+        calls.push({ cmd, args, opts });
+        if (args[0] === 'image' && args[1] === 'ls') {
+            cb(null, [
+                JSON.stringify({ Repository: 'opspilot-fastapi-demo', Tag: 'v1', ID: 'id1', CreatedAt: 'now', Size: '100MB' }),
+                JSON.stringify({ Repository: 'opspilot-fastapi-demo', Tag: 'v2', ID: 'id2', CreatedAt: 'now', Size: '100MB' }),
+                JSON.stringify({ Repository: 'opspilot-taskflow', Tag: 'old', ID: 'id3', CreatedAt: 'now', Size: '200MB' }),
+                JSON.stringify({ Repository: 'postgres', Tag: '16-alpine', ID: 'id4', CreatedAt: 'now', Size: '80MB' })
+            ].join('\n'), '');
+            return;
+        }
+        if (args[0] === 'ps') {
+            cb(null, 'opspilot-fastapi-demo:v1\npostgres:16-alpine\n', '');
+            return;
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+            cb(null, `Untagged: ${args[2]}\n`, '');
+            return;
+        }
+        cb(new Error(`Unexpected command: ${args.join(' ')}`), '', '');
+    };
+
+    const result = await cleanupUnusedOpsPilotImages({
+        keepReferences: ['opspilot-fastapi-demo:v2'],
+        execFileImpl
+    });
+
+    assert.deepEqual(result.candidates, ['opspilot-taskflow:old']);
+    assert.deepEqual(result.removed, ['opspilot-taskflow:old']);
+    assert.equal(result.skipped.length, 2);
+    assert.equal(calls.filter(c => c.args[1] === 'rm').length, 1);
+});
+
+test('cleanupUnusedOpsPilotImages supports dryRun, protects stopped containers by image ID, handles shared tags, and ignores unrelated images', async () => {
+    const calls = [];
+    const execFileImpl = (cmd, args, opts, cb) => {
+        calls.push({ cmd, args, opts });
+        if (args[0] === 'image' && args[1] === 'ls') {
+            cb(null, [
+                JSON.stringify({ Repository: 'opspilot-api', Tag: 'v1', ID: 'sha256:111111111111', CreatedAt: 'now', Size: '100MB' }),
+                JSON.stringify({ Repository: 'opspilot-api', Tag: 'v1-alias', ID: 'sha256:111111111111', CreatedAt: 'now', Size: '100MB' }),
+                JSON.stringify({ Repository: 'opspilot-worker', Tag: 'v1', ID: 'sha256:222222222222', CreatedAt: 'now', Size: '120MB' }),
+                JSON.stringify({ Repository: 'opspilot-worker', Tag: 'stale', ID: 'sha256:333333333333', CreatedAt: 'now', Size: '120MB' }),
+                JSON.stringify({ Repository: 'nginx', Tag: '1.27-alpine', ID: 'sha256:999999999999', CreatedAt: 'now', Size: '40MB' })
+            ].join('\n'), '');
+            return;
+        }
+        if (args[0] === 'ps' && args.includes('-q')) {
+            // Includes both running and stopped container IDs
+            cb(null, 'cont-running-1\ncont-stopped-2\n', '');
+            return;
+        }
+        if (args[0] === 'ps') {
+            cb(null, 'opspilot-api:v1\nsome-stopped-tag\nnginx:1.27-alpine\n', '');
+            return;
+        }
+        if (args[0] === 'inspect') {
+            // cont-stopped-2 uses sha256:222222222222 even though its tag wasn't opspilot-worker:v1
+            cb(null, 'sha256:111111111111\nsha256:222222222222\n', '');
+            return;
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+            cb(null, `Untagged: ${args[2]}\n`, '');
+            return;
+        }
+        cb(new Error(`Unexpected command: ${args.join(' ')}`), '', '');
+    };
+
+    const dryResult = await cleanupUnusedOpsPilotImages({
+        dryRun: true,
+        execFileImpl
+    });
+
+    assert.equal(dryResult.dryRun, true);
+    assert.deepEqual(dryResult.candidates, ['opspilot-worker:stale']);
+    assert.deepEqual(dryResult.removed, []);
+    // opspilot-api:v1, opspilot-api:v1-alias (shared ID), and opspilot-worker:v1 (stopped container ID) are all skipped
+    assert.equal(dryResult.skipped.length, 3);
+    assert.ok(dryResult.skipped.every(s => s.reason === 'in_use'));
+    assert.equal(calls.filter(c => c.args[1] === 'rm').length, 0);
+
+    const liveResult = await cleanupUnusedOpsPilotImages({
+        dryRun: false,
+        execFileImpl
+    });
+    assert.equal(liveResult.dryRun, false);
+    assert.deepEqual(liveResult.removed, ['opspilot-worker:stale']);
+    assert.equal(calls.filter(c => c.args[1] === 'rm').length, 1);
+    assert.equal(calls.find(c => c.args[1] === 'rm').args[2], 'opspilot-worker:stale');
 });

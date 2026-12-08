@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opspilot-platform-api
+  namespace: opspilot-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opspilot-platform-api
+  template:
+    metadata:
+      labels:
+        app: opspilot-platform-api
+    spec:
+      containers:
+        - name: api
+          image: opspilot-platform-api:1.0.0
+          ports:
+            - containerPort: 4000
+          envFrom:
+            - configMapRef:
+                name: opspilot-platform-config
+            - secretRef:
+                name: opspilot-platform-credentials
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 4000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 4000
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opspilot-platform-api
+  namespace: opspilot-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: opspilot-platform-api
+  ports:
+    - port: 4000
+      targetPort: 4000

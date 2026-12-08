@@ -21,6 +21,7 @@ spec:
       repository: opspilot-fastapi-demo
 
   health:
+    baseUrl: http://127.0.0.1:8001
     endpoints:
       - /health
 
@@ -29,3 +30,4 @@ spec:
       - compose
     compose:
       file: apps/fastapi-demo/docker-compose.yml
+      service: fastapi-demo

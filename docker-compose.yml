@@ -1,0 +1,181 @@
+name: opspilot-platform
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: opspilot-platform-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${OPSPILOT_DB_NAME:-opspilot_platform}
+      POSTGRES_USER: ${OPSPILOT_DB_USER:-opspilot}
+      POSTGRES_PASSWORD: ${OPSPILOT_DB_PASSWORD:?Set OPSPILOT_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${OPSPILOT_DB_PORT:-5435}:5432"
+    volumes:
+      - opspilot_platform_pgdata:/var/lib/postgresql/data
+    networks:
+      - opspilot_platform_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${OPSPILOT_DB_USER:-opspilot} -d ${OPSPILOT_DB_NAME:-opspilot_platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: opspilot-platform-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173,http://127.0.0.1:5173}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${OPSPILOT_DB_NAME:-opspilot_platform}
+      DB_USER: ${OPSPILOT_DB_USER:-opspilot}
+      DB_PASSWORD: ${OPSPILOT_DB_PASSWORD:?Set OPSPILOT_DB_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET in .env}
+      EMBEDDED_WORKER: "false"
+      WORKER_HEARTBEAT_STALE_MS: ${WORKER_HEARTBEAT_STALE_MS:-30000}
+      PROMETHEUS_URL: http://prometheus:9090
+      GRAFANA_URL: http://grafana:3000
+      JENKINS_URL: ${JENKINS_URL:-http://host.docker.internal:8080}
+      JENKINS_USER: ${JENKINS_USER:-}
+      JENKINS_API_TOKEN: ${JENKINS_API_TOKEN:-}
+      NAGIOS_URL: ${NAGIOS_URL:-http://host.docker.internal:8082/nagios4/}
+      NAGIOS_USER: ${NAGIOS_USER:-}
+      NAGIOS_PASSWORD: ${NAGIOS_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${OPSPILOT_API_PORT:-4000}:4000"
+    networks:
+      - opspilot_platform_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  worker:
+    build:
+      context: .
+      dockerfile: services/worker/Dockerfile
+    container_name: opspilot-platform-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${OPSPILOT_DB_NAME:-opspilot_platform}
+      DB_USER: ${OPSPILOT_DB_USER:-opspilot}
+      DB_PASSWORD: ${OPSPILOT_DB_PASSWORD:?Set OPSPILOT_DB_PASSWORD in .env}
+      WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-1500}
+      WORKER_JOB_TIMEOUT_MS: ${WORKER_JOB_TIMEOUT_MS:-600000}
+      WORKER_HEARTBEAT_INTERVAL_MS: ${WORKER_HEARTBEAT_INTERVAL_MS:-10000}
+      JENKINS_URL: ${JENKINS_URL:-http://host.docker.internal:8080}
+      JENKINS_USER: ${JENKINS_USER:-}
+      JENKINS_API_TOKEN: ${JENKINS_API_TOKEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - opspilot_worker_state:/app/.opspilot
+    networks:
+      - opspilot_platform_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  frontend:
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+    container_name: opspilot-platform-frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${OPSPILOT_WEB_PORT:-5173}:8080"
+    networks:
+      - opspilot_platform_net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: opspilot-platform-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - opspilot_prometheus_data:/prometheus
+    networks:
+      - opspilot_platform_net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    container_name: opspilot-platform-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - opspilot_grafana_data:/var/lib/grafana
+    networks:
+      - opspilot_platform_net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+volumes:
+  opspilot_platform_pgdata:
+  opspilot_worker_state:
+  opspilot_prometheus_data:
+  opspilot_grafana_data:
+
+networks:
+  opspilot_platform_net:
+    driver: bridge

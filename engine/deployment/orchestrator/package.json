@@ -1,0 +1,10 @@
+{
+  "name": "opspilot-deployment-orchestrator",
+  "version": "1.0.0",
+  "description": "Coordinates image lifecycle and application deployment",
+  "main": "src/orchestrator.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "ISC"
+}

@@ -1,0 +1,29 @@
+groups:
+  - name: opspilot-platform-alerts
+    rules:
+      - alert: OpsPilotApiDown
+        expr: up{job="opspilot-platform-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: OpsPilot Platform API is down
+          description: Prometheus cannot scrape opspilot-platform-api /metrics for over 1 minute.
+
+      - alert: OpsPilotApiHighErrorRate
+        expr: increase(opspilot_api_errors_total[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Elevated 5xx error count on OpsPilot API
+          description: More than 5 HTTP 5xx responses detected in the last 5 minutes.
+
+      - alert: OpsPilotApiHighLatency
+        expr: opspilot_api_avg_latency_ms > 1000
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: High average latency on OpsPilot API
+          description: Recent average request latency exceeded 1000ms.

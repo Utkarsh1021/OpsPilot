@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opspilot-platform-frontend
+  namespace: opspilot-platform
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opspilot-platform-frontend
+  template:
+    metadata:
+      labels:
+        app: opspilot-platform-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: opspilot-platform-frontend:1.0.0
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opspilot-platform-frontend
+  namespace: opspilot-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: opspilot-platform-frontend
+  ports:
+    - port: 80
+      targetPort: 8080

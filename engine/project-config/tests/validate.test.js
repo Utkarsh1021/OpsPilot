@@ -226,7 +226,14 @@ test("rejects source directories that resolve outside the repository through a s
             }
         );
     } finally {
-        fs.rmSync(symlinkPath, { force: true });
+        try {
+            fs.lstatSync(symlinkPath);
+            fs.unlinkSync(symlinkPath);
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                throw error;
+            }
+        }
         fs.rmSync(outsideDir, { recursive: true, force: true });
     }
 });

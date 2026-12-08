@@ -20,13 +20,51 @@ function detectProjectFromSource(sourcePath) {
         packageManager: 'unknown'
     };
 
+    const normalizedSource = sourcePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const composeFile = hasFile('docker-compose.yml')
+        ? path.posix.join(normalizedSource, 'docker-compose.yml')
+        : hasFile('compose.yaml')
+            ? path.posix.join(normalizedSource, 'compose.yaml')
+            : null;
+
+    const k8sCandidates = ['k8s', 'kubernetes', 'manifests', 'deploy/k8s'];
+    let kubernetesDir = null;
+    for (const candidate of k8sCandidates) {
+        const full = path.join(absoluteSource, candidate);
+        if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+            kubernetesDir = path.posix.join(normalizedSource, candidate);
+            break;
+        }
+    }
+
+    let ansiblePlaybook = null;
+    let ansibleRole = null;
+    const playbookCandidates = ['ansible/playbook.yml', 'ansible/deploy.yml', 'playbook.yml', 'deploy.yml'];
+    for (const pb of playbookCandidates) {
+        const fullPb = path.join(absoluteSource, pb);
+        if (fs.existsSync(fullPb) && fs.statSync(fullPb).isFile()) {
+            ansiblePlaybook = path.posix.join(normalizedSource, pb);
+            break;
+        }
+    }
+    const rolesRootCandidates = ['ansible/roles', 'roles'];
+    for (const rolesRoot of rolesRootCandidates) {
+        const fullRoles = path.join(absoluteSource, rolesRoot);
+        if (fs.existsSync(fullRoles) && fs.statSync(fullRoles).isDirectory()) {
+            const subDirs = fs.readdirSync(fullRoles, { withFileTypes: true }).filter((d) => d.isDirectory());
+            if (subDirs.length > 0) {
+                ansibleRole = path.posix.join(normalizedSource, rolesRoot, subDirs[0].name);
+                break;
+            }
+        }
+    }
+
     const detectedFiles = {
         dockerfile: hasFile('Dockerfile') ? 'Dockerfile' : null,
-        composeFile: hasFile('docker-compose.yml')
-            ? path.posix.join(sourcePath.replace(/\\/g, '/'), 'docker-compose.yml')
-            : hasFile('compose.yaml')
-                ? path.posix.join(sourcePath.replace(/\\/g, '/'), 'compose.yaml')
-                : null,
+        composeFile,
+        kubernetesDir,
+        ansiblePlaybook,
+        ansibleRole,
         packageJson: hasFile('package.json'),
         packageLock: hasFile('package-lock.json'),
         requirementsTxt: hasFile('requirements.txt'),
@@ -95,6 +133,12 @@ function detectProjectFromSource(sourcePath) {
     if (detectedFiles.composeFile) {
         targets.push('compose');
     }
+    if (detectedFiles.kubernetesDir) {
+        targets.push('kubernetes');
+    }
+    if (detectedFiles.ansiblePlaybook && detectedFiles.ansibleRole) {
+        targets.push('ansible');
+    }
 
     const suggestedConfig = {
         apiVersion: 'opspilot.io/v1alpha1',
@@ -126,6 +170,21 @@ function detectProjectFromSource(sourcePath) {
                         compose: {
                             file: detectedFiles.composeFile,
                             ...(composeService ? { service: composeService } : {})
+                        }
+                    }
+                    : {}),
+                ...(detectedFiles.kubernetesDir
+                    ? {
+                        kubernetes: {
+                            manifests: detectedFiles.kubernetesDir
+                        }
+                    }
+                    : {}),
+                ...(detectedFiles.ansiblePlaybook && detectedFiles.ansibleRole
+                    ? {
+                        ansible: {
+                            playbook: detectedFiles.ansiblePlaybook,
+                            role: detectedFiles.ansibleRole
                         }
                     }
                     : {})

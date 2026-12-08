@@ -58,6 +58,8 @@ services:
       NAGIOS_PASSWORD: ${NAGIOS_PASSWORD:-}
     ports:
       - "127.0.0.1:${OPSPILOT_API_PORT:-4000}:4000"
+    volumes:
+      - opspilot_imported_projects:/app/apps/imported
     networks:
       - opspilot_platform_net
     extra_hosts:
@@ -95,6 +97,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - opspilot_worker_state:/app/.opspilot
+      - opspilot_imported_projects:/app/apps/imported
     networks:
       - opspilot_platform_net
     extra_hosts:
@@ -173,6 +176,7 @@ services:
 volumes:
   opspilot_platform_pgdata:
   opspilot_worker_state:
+  opspilot_imported_projects:
   opspilot_prometheus_data:
   opspilot_grafana_data:
 

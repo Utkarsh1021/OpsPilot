@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, FolderGit2, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, FolderGit2, GitBranch, Plus, Search, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -7,6 +7,26 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { EmptyState, ErrorState, LoadingState, SectionCard } from '../components/DataStates';
 import { StatusBadge } from '../components/StatusBadge';
 import type { EnvironmentConfig, Project } from '../types/api';
+
+type RegistrationMode = 'github' | 'files' | 'source' | 'config';
+
+interface ImportedFileItem {
+  path: string;
+  contentBase64: string;
+  size: number;
+}
+
+const SKIPPED_IMPORT_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', '.next']);
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 export function ProjectsPage() {
   const { user } = useAuth();
@@ -20,13 +40,19 @@ export function ProjectsPage() {
   const [search, setSearch] = useState('');
   const [runtimeFilter, setRuntimeFilter] = useState('');
 
-  // Discovery / Register form
-  const [regMode, setRegMode] = useState<'config' | 'source'>('config');
+  // Discovery / Register / Import form
+  const [regMode, setRegMode] = useState<RegistrationMode>('github');
   const [configPath, setConfigPath] = useState('configs/projects/fastapi-demo.yaml');
   const [sourcePath, setSourcePath] = useState('apps/fastapi-demo');
+  const [githubUrl, setGithubUrl] = useState('');
+  const [githubBranch, setGithubBranch] = useState('');
+  const [githubSubdir, setGithubSubdir] = useState('');
+  const [importedFiles, setImportedFiles] = useState<ImportedFileItem[]>([]);
+  const [projectSlug, setProjectSlug] = useState('');
   const [projectName, setProjectName] = useState('');
   const [description, setDescription] = useState('');
   const [discovery, setDiscovery] = useState<any>(null);
+  const [importErrorDetails, setImportErrorDetails] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   // Selected project detail & environment editor
@@ -66,24 +92,122 @@ export function ProjectsPage() {
     }
   };
 
+  const importPreflight = useMemo(() => {
+    const paths = new Set(importedFiles.map((f) => f.path));
+    const hasNode = paths.has('package.json') && paths.has('package-lock.json');
+    const hasPython = paths.has('requirements.txt');
+    const hasDockerfile = paths.has('Dockerfile');
+    const hasCompose = paths.has('docker-compose.yml') || paths.has('compose.yaml');
+    const hasK8s = importedFiles.some((f) => /^(k8s|kubernetes|manifests|deploy\/k8s)\//i.test(f.path));
+    const hasAnsible =
+      importedFiles.some((f) => /^(ansible\/)?(playbook|deploy)\.ya?ml$/i.test(f.path)) &&
+      importedFiles.some((f) => /^(ansible\/)?roles\/[^/]+\//i.test(f.path));
+
+    return {
+      hasRuntime: hasNode || hasPython,
+      runtimeLabel: hasNode ? 'Node.js (npm)' : hasPython ? 'Python (pip)' : paths.has('package.json') ? 'Node.js (missing package-lock.json)' : 'Not detected',
+      hasDockerfile,
+      hasTarget: hasCompose || hasK8s || hasAnsible,
+      targetLabel: hasCompose ? 'Docker Compose' : hasK8s ? 'Kubernetes manifests' : hasAnsible ? 'Ansible playbook/role' : 'Not detected'
+    };
+  }, [importedFiles]);
+
+  const handleFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setImportErrorDetails([]);
+    const rawFiles = Array.from(fileList);
+
+    const relativePaths = rawFiles.map((file) => {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      return rel.replace(/\\/g, '/').replace(/^\/+/, '');
+    });
+
+    const firstSegments = new Set(relativePaths.map((p) => p.split('/')[0]).filter(Boolean));
+    const stripRootFolder = firstSegments.size === 1 && relativePaths.every((p) => p.includes('/'));
+
+    const prepared: ImportedFileItem[] = [];
+    for (let i = 0; i < rawFiles.length; i += 1) {
+      const file = rawFiles[i];
+      let rel = relativePaths[i];
+      if (stripRootFolder) {
+        rel = rel.slice(rel.indexOf('/') + 1);
+      }
+      if (!rel) continue;
+      const segments = rel.split('/');
+      if (segments.some((seg) => SKIPPED_IMPORT_DIRS.has(seg))) {
+        continue;
+      }
+      const buf = await file.arrayBuffer();
+      prepared.push({
+        path: rel,
+        contentBase64: arrayBufferToBase64(buf),
+        size: file.size
+      });
+    }
+
+    setImportedFiles(prepared);
+    if (!projectName && stripRootFolder) {
+      const rootName = Array.from(firstSegments)[0];
+      if (rootName) setProjectName(rootName);
+    }
+    notify('info', `Prepared ${prepared.length} application file(s) for import.`);
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setImportErrorDetails([]);
     try {
-      const payload =
-        regMode === 'config'
-          ? { configPath, name: projectName || undefined, description: description || undefined }
-          : { sourcePath, name: projectName || undefined, description: description || undefined };
-      const res = await apiRequest<{ project: Project }>('/api/projects', {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      });
+      let res: { project: Project };
+      if (regMode === 'github' || regMode === 'files') {
+        const payload =
+          regMode === 'github'
+            ? {
+                mode: 'github',
+                githubUrl: githubUrl.trim(),
+                branch: githubBranch.trim() || undefined,
+                subdirectory: githubSubdir.trim() || undefined,
+                name: projectName.trim() || undefined,
+                slug: projectSlug.trim() || undefined,
+                description: description.trim() || undefined
+              }
+            : {
+                mode: 'files',
+                files: importedFiles.map(({ path, contentBase64 }) => ({ path, contentBase64 })),
+                name: projectName.trim() || undefined,
+                slug: projectSlug.trim() || undefined,
+                description: description.trim() || undefined
+              };
+        res = await apiRequest<{ project: Project }>('/api/projects/import', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+      } else {
+        const payload =
+          regMode === 'config'
+            ? { configPath, name: projectName || undefined, description: description || undefined }
+            : { sourcePath, name: projectName || undefined, description: description || undefined };
+        res = await apiRequest<{ project: Project }>('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+      }
       notify('success', `Project '${res.project.name}' registered.`);
       setProjectName('');
+      setProjectSlug('');
       setDescription('');
+      setGithubUrl('');
+      setGithubBranch('');
+      setGithubSubdir('');
+      setImportedFiles([]);
       await loadProjects();
       await openProject(res.project.id);
     } catch (err: any) {
+      if (Array.isArray(err?.details)) {
+        setImportErrorDetails(
+          err.details.map((d: any) => (typeof d === 'string' ? d : `${d.path || ''}: ${d.message || JSON.stringify(d)}`))
+        );
+      }
       notify('error', err.message);
     } finally {
       setSubmitting(false);
@@ -148,35 +272,164 @@ export function ProjectsPage() {
       <div>
         <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Projects & Discovery</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          Register applications from YAML config or auto-detect source runtime, Dockerfile, and Compose targets
+          Import applications from GitHub or local code, or register repo-local configs with runtime & deployment validation
         </p>
       </div>
 
       {canWrite && (
-        <SectionCard title="Register Application" subtitle="Validate configuration against OpsPilot JSON schema before onboarding">
-          <div className="mb-4 flex gap-2">
+        <SectionCard
+          title="Register Application"
+          subtitle="Supports Node.js (npm + package.json + package-lock.json) or Python (pip + requirements.txt), Dockerfile, and Compose/Kubernetes/Ansible"
+        >
+          <div className="mb-4 flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => setRegMode('config')}
+              onClick={() => {
+                setRegMode('github');
+                setImportErrorDetails([]);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                regMode === 'github' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              Clone from GitHub
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRegMode('files');
+                setImportErrorDetails([]);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                regMode === 'files' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Import App Code
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRegMode('source');
+                setImportErrorDetails([]);
+              }}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                regMode === 'source' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              Auto-Discover from Repo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRegMode('config');
+                setImportErrorDetails([]);
+              }}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
                 regMode === 'config' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
               }`}
             >
               From Config YAML
             </button>
-            <button
-              type="button"
-              onClick={() => setRegMode('source')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                regMode === 'source' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-              }`}
-            >
-              Auto-Discover from Source
-            </button>
           </div>
 
           <form onSubmit={handleRegister} className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {regMode === 'config' ? (
+            {regMode === 'github' ? (
+              <>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    GitHub Repository URL (HTTPS)
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    placeholder="https://github.com/username/my-app"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    Branch (optional, defaults to repo default)
+                  </label>
+                  <input
+                    type="text"
+                    value={githubBranch}
+                    onChange={(e) => setGithubBranch(e.target.value)}
+                    placeholder="main"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    Subdirectory in Repo (optional, for monorepos)
+                  </label>
+                  <input
+                    type="text"
+                    value={githubSubdir}
+                    onChange={(e) => setGithubSubdir(e.target.value)}
+                    placeholder="apps/my-service"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </>
+            ) : regMode === 'files' ? (
+              <div className="md:col-span-2 space-y-3">
+                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 p-4 dark:border-slate-700 dark:bg-slate-900/40">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        Select your application folder or files
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        Automatically excludes <code>node_modules/</code>, <code>.git/</code>, <code>.venv/</code>, and <code>dist/</code>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <label className="cursor-pointer rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600">
+                        Choose Folder
+                        <input
+                          type="file"
+                          className="hidden"
+                          multiple
+                          {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                          onChange={(e) => handleFilesSelected(e.target.files)}
+                        />
+                      </label>
+                      <label className="cursor-pointer rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800">
+                        Choose Files
+                        <input
+                          type="file"
+                          className="hidden"
+                          multiple
+                          onChange={(e) => handleFilesSelected(e.target.files)}
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {importedFiles.length > 0 && (
+                    <div className="mt-3 grid grid-cols-1 gap-2 border-t border-slate-200 pt-3 text-xs sm:grid-cols-3 dark:border-slate-800">
+                      <div className={importPreflight.hasRuntime ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                        Runtime: {importPreflight.runtimeLabel}
+                      </div>
+                      <div className={importPreflight.hasDockerfile ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                        Dockerfile: {importPreflight.hasDockerfile ? 'Found' : 'Missing'}
+                      </div>
+                      <div className={importPreflight.hasTarget ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                        Target: {importPreflight.targetLabel}
+                      </div>
+                      <div className="sm:col-span-3 text-[11px] text-slate-500 dark:text-slate-400">
+                        {importedFiles.length} file(s) staged (
+                        {(importedFiles.reduce((sum, f) => sum + f.size, 0) / 1024).toFixed(1)} KB)
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : regMode === 'config' ? (
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">Config Path (repo-relative)</label>
                 <input
@@ -210,7 +463,9 @@ export function ProjectsPage() {
             )}
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">Override Display Name (optional)</label>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                {regMode === 'github' || regMode === 'files' ? 'Project Name (optional)' : 'Override Display Name (optional)'}
+              </label>
               <input
                 type="text"
                 value={projectName}
@@ -219,6 +474,20 @@ export function ProjectsPage() {
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
+
+            {(regMode === 'github' || regMode === 'files') && (
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">Custom Slug (optional, lowercase)</label>
+                <input
+                  type="text"
+                  value={projectSlug}
+                  onChange={(e) => setProjectSlug(e.target.value.toLowerCase())}
+                  placeholder="my-awesome-app"
+                  pattern="^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            )}
 
             <div className="md:col-span-2 flex flex-wrap items-center gap-3">
               <input
@@ -230,14 +499,35 @@ export function ProjectsPage() {
               />
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || (regMode === 'files' && importedFiles.length === 0)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
               >
                 <Plus className="h-4 w-4" />
-                {submitting ? 'Registering...' : 'Register Project'}
+                {submitting
+                  ? regMode === 'github'
+                    ? 'Cloning & Validating...'
+                    : regMode === 'files'
+                      ? 'Importing & Validating...'
+                      : 'Registering...'
+                  : regMode === 'github'
+                    ? 'Clone & Register'
+                    : regMode === 'files'
+                      ? 'Import & Register'
+                      : 'Register Project'}
               </button>
             </div>
           </form>
+
+          {importErrorDetails.length > 0 && (
+            <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50/80 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+              <div className="font-semibold">Validation errors:</div>
+              <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                {importErrorDetails.map((msg, idx) => (
+                  <li key={idx}>{msg}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {discovery && regMode === 'source' && (
             <div className="mt-4 rounded-lg border border-indigo-200 bg-indigo-50/70 p-3 text-xs dark:border-indigo-900 dark:bg-indigo-950/30">

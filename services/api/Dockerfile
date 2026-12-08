@@ -2,6 +2,8 @@ FROM node:22-alpine
 
 WORKDIR /app
 
+RUN apk add --no-cache git
+
 # Install production dependencies for shared engines and API/worker modules
 COPY engine/project-config/package*.json ./engine/project-config/
 RUN npm ci --omit=dev --prefix engine/project-config
@@ -21,7 +23,7 @@ COPY services/worker ./services/worker
 COPY apps/fastapi-demo ./apps/fastapi-demo
 COPY apps/backend-node/package*.json apps/backend-node/Dockerfile apps/backend-node/docker-compose.yml ./apps/backend-node/
 
-RUN chown -R node:node /app
+RUN mkdir -p /app/apps/imported && chown -R node:node /app
 USER node
 
 WORKDIR /app/services/api

@@ -39,7 +39,14 @@ function createApp() {
             legacyHeaders: false
         })
     );
-    app.use(express.json({ limit: '1mb' }));
+    const defaultJsonParser = express.json({ limit: '1mb' });
+    const importJsonParser = express.json({ limit: '25mb' });
+    app.use((req, res, next) => {
+        if (req.path === '/api/projects/import') {
+            return importJsonParser(req, res, next);
+        }
+        return defaultJsonParser(req, res, next);
+    });
     app.use(express.urlencoded({ extended: true, limit: '1mb' }));
     app.use(metricsMiddleware);
 

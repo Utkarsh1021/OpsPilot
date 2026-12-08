@@ -25,4 +25,5 @@ Thumbs.db
 
 # OpsPilot local runtime state
 .opspilot/
+apps/imported/
 

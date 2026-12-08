@@ -11,6 +11,14 @@ const { parsePagination } = require('../utils/pagination');
 const { recordAuditEvent } = require('../utils/audit');
 const { isGlobalOperator, canAccessProject, canMutateProject } = require('../utils/authorization');
 const { detectProjectFromSource } = require('../services/projectDiscovery');
+const {
+    sanitizeSlug,
+    validateGithubUrl,
+    getImportedSourcePaths,
+    removeDirectorySafe,
+    importFromGithub,
+    importFromFiles
+} = require('../services/projectImport');
 const { getEnvironmentPolicy } = require('../services/environmentPolicies');
 const { validateProjectConfig } = require('../../../../engine/project-config/src/validate');
 
@@ -42,6 +50,25 @@ const updateEnvironmentSchema = z.object({
     secretRefs: z.array(z.string().trim().min(1).max(120)).optional()
 });
 
+const importedFileSchema = z.object({
+    path: z.string().trim().min(1).max(400),
+    contentBase64: z.string().max(28 * 1024 * 1024)
+});
+
+const importProjectSchema = z.object({
+    mode: z.enum(['github', 'files']),
+    githubUrl: z.string().trim().url().max(500).optional(),
+    branch: z.string().trim().max(120).optional(),
+    subdirectory: z.string().trim().max(300).optional(),
+    files: z.array(importedFileSchema).min(1).max(500).optional(),
+    name: z.string().trim().min(1).max(150).optional(),
+    slug: z.string().trim().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
+    description: z.string().max(1000).optional(),
+    baseUrl: z.string().url().optional(),
+    composeService: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
+    healthEndpoints: z.array(z.string().startsWith('/')).min(1).optional()
+});
+
 async function discoverProject(req, res, next) {
     try {
         const { sourcePath } = req.validatedBody;
@@ -59,6 +86,92 @@ async function discoverProject(req, res, next) {
                 message: error.message
             }
         });
+    }
+}
+
+async function persistProjectRecord({
+    cfg,
+    relativeConfigPath,
+    name,
+    description,
+    userId,
+    ipAddress,
+    auditAction = 'project.registered',
+    extraAuditMetadata = {}
+}) {
+    const slug = cfg.metadata.slug;
+    const projectId = crypto.randomUUID();
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const insertProject = await client.query(
+            `INSERT INTO projects (
+                id, name, slug, description, config_path, source_path,
+                runtime_language, runtime_version, package_manager, repository,
+                config_json, created_by
+            )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+             RETURNING *`,
+            [
+                projectId,
+                name,
+                slug,
+                description || null,
+                relativeConfigPath,
+                cfg.spec.source.path,
+                cfg.spec.runtime.language,
+                cfg.spec.runtime.version,
+                cfg.spec.runtime.packageManager,
+                cfg.spec.build.image.repository,
+                JSON.stringify(cfg),
+                userId
+            ]
+        );
+
+        const defaultEnvs = ['development', 'staging', 'production'].map((envName) => {
+            const policy = getEnvironmentPolicy(envName);
+            const suffix = policy.defaultComposeSuffix || envName;
+            return {
+                name: envName,
+                baseUrl: cfg.spec.health.baseUrl || null,
+                composeProjectName: `opspilot-${slug}-${suffix}`,
+                requiresApproval: Boolean(policy.requiresApproval)
+            };
+        });
+
+        for (const envItem of defaultEnvs) {
+            await client.query(
+                `INSERT INTO environments (id, project_id, name, base_url, compose_project_name, requires_approval)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                    crypto.randomUUID(),
+                    projectId,
+                    envItem.name,
+                    envItem.baseUrl,
+                    envItem.composeProjectName,
+                    envItem.requiresApproval
+                ]
+            );
+        }
+
+        await client.query('COMMIT');
+
+        await recordAuditEvent({
+            userId,
+            action: auditAction,
+            resourceType: 'project',
+            resourceId: projectId,
+            ipAddress,
+            metadata: { slug, configPath: relativeConfigPath, ...extraAuditMetadata }
+        });
+
+        return insertProject.rows[0];
+    } catch (dbErr) {
+        await client.query('ROLLBACK');
+        throw dbErr;
+    } finally {
+        client.release();
     }
 }
 
@@ -118,85 +231,19 @@ async function registerProject(req, res, next) {
         }
 
         const cfg = validation.config;
-        const slug = cfg.metadata.slug;
-        const name = input.name || cfg.metadata.name;
-        const projectId = crypto.randomUUID();
+        const project = await persistProjectRecord({
+            cfg,
+            relativeConfigPath,
+            name: input.name || cfg.metadata.name,
+            description: input.description,
+            userId: req.user.id,
+            ipAddress: req.ip
+        });
 
-        const client = await pool.connect();
-        try {
-            await client.query('BEGIN');
-
-            const insertProject = await client.query(
-                `INSERT INTO projects (
-                    id, name, slug, description, config_path, source_path,
-                    runtime_language, runtime_version, package_manager, repository,
-                    config_json, created_by
-                )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
-                 RETURNING *`,
-                [
-                    projectId,
-                    name,
-                    slug,
-                    input.description || null,
-                    relativeConfigPath,
-                    cfg.spec.source.path,
-                    cfg.spec.runtime.language,
-                    cfg.spec.runtime.version,
-                    cfg.spec.runtime.packageManager,
-                    cfg.spec.build.image.repository,
-                    JSON.stringify(cfg),
-                    req.user.id
-                ]
-            );
-
-            const defaultEnvs = ['development', 'staging', 'production'].map((envName) => {
-                const policy = getEnvironmentPolicy(envName);
-                const suffix = policy.defaultComposeSuffix || envName;
-                return {
-                    name: envName,
-                    baseUrl: cfg.spec.health.baseUrl || null,
-                    composeProjectName: `opspilot-${slug}-${suffix}`,
-                    requiresApproval: Boolean(policy.requiresApproval)
-                };
-            });
-
-            for (const envItem of defaultEnvs) {
-                await client.query(
-                    `INSERT INTO environments (id, project_id, name, base_url, compose_project_name, requires_approval)
-                     VALUES ($1, $2, $3, $4, $5, $6)`,
-                    [
-                        crypto.randomUUID(),
-                        projectId,
-                        envItem.name,
-                        envItem.baseUrl,
-                        envItem.composeProjectName,
-                        envItem.requiresApproval
-                    ]
-                );
-            }
-
-            await client.query('COMMIT');
-
-            await recordAuditEvent({
-                userId: req.user.id,
-                action: 'project.registered',
-                resourceType: 'project',
-                resourceId: projectId,
-                ipAddress: req.ip,
-                metadata: { slug, configPath: relativeConfigPath }
-            });
-
-            return res.status(201).json({
-                success: true,
-                project: insertProject.rows[0]
-            });
-        } catch (dbErr) {
-            await client.query('ROLLBACK');
-            throw dbErr;
-        } finally {
-            client.release();
-        }
+        return res.status(201).json({
+            success: true,
+            project
+        });
     } catch (error) {
         if (error.code === '23505') {
             return res.status(409).json({
@@ -208,6 +255,150 @@ async function registerProject(req, res, next) {
             });
         }
         return next(error);
+    }
+}
+
+async function importProject(req, res, next) {
+    const input = req.validatedBody;
+    let importedPaths = null;
+    let configAbsPath = null;
+
+    const cleanupFailedImport = () => {
+        if (importedPaths?.absPath) {
+            removeDirectorySafe(importedPaths.absPath);
+        }
+        if (configAbsPath && fs.existsSync(configAbsPath)) {
+            fs.rmSync(configAbsPath, { force: true });
+        }
+    };
+
+    try {
+        let derivedSlug = input.slug || (input.name ? sanitizeSlug(input.name) : null);
+
+        if (input.mode === 'github') {
+            if (!input.githubUrl) {
+                return res.status(400).json({
+                    success: false,
+                    error: { code: 'VALIDATION_ERROR', message: 'githubUrl is required for GitHub import.' }
+                });
+            }
+            const parsedGh = validateGithubUrl(input.githubUrl);
+            if (!derivedSlug) {
+                derivedSlug = sanitizeSlug(parsedGh.repo);
+            }
+        } else {
+            if (!input.files || input.files.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: { code: 'VALIDATION_ERROR', message: 'files are required for direct code import.' }
+                });
+            }
+            if (!derivedSlug) {
+                derivedSlug = sanitizeSlug('imported-app');
+            }
+        }
+
+        const existing = await pool.query('SELECT id FROM projects WHERE slug = $1', [derivedSlug]);
+        if (existing.rows.length > 0) {
+            return res.status(409).json({
+                success: false,
+                error: {
+                    code: 'PROJECT_EXISTS',
+                    message: `A project with slug '${derivedSlug}' is already registered. Choose a custom slug or name.`
+                }
+            });
+        }
+
+        importedPaths = getImportedSourcePaths(derivedSlug);
+        removeDirectorySafe(importedPaths.absPath);
+
+        if (input.mode === 'github') {
+            await importFromGithub({
+                githubUrl: input.githubUrl,
+                branch: input.branch,
+                subdirectory: input.subdirectory,
+                targetAbsDir: importedPaths.absPath
+            });
+        } else {
+            importFromFiles({
+                files: input.files,
+                targetAbsDir: importedPaths.absPath
+            });
+        }
+
+        const discovery = detectProjectFromSource(importedPaths.relPath);
+        const configObj = discovery.suggestedConfig;
+        configObj.metadata.slug = importedPaths.slug;
+        configObj.metadata.name = input.name || configObj.metadata.name || importedPaths.slug;
+        configObj.spec.build.image.repository = `opspilot-${importedPaths.slug}`;
+        if (input.baseUrl) configObj.spec.health.baseUrl = input.baseUrl;
+        if (input.healthEndpoints) configObj.spec.health.endpoints = input.healthEndpoints;
+        if (input.composeService && configObj.spec.deployment.compose) {
+            configObj.spec.deployment.compose.service = input.composeService;
+        }
+
+        const targetRelConfigPath = `configs/projects/${importedPaths.slug}.yaml`;
+        configAbsPath = resolveInsideRepo(targetRelConfigPath, {
+            mustExist: false,
+            baseDir: REPO_ROOT,
+            boundaryDir: path.join(REPO_ROOT, 'configs/projects')
+        });
+        fs.mkdirSync(path.dirname(configAbsPath), { recursive: true });
+        fs.writeFileSync(configAbsPath, YAML.stringify(configObj), 'utf8');
+
+        const validation = validateProjectConfig(targetRelConfigPath);
+        if (!validation.valid) {
+            cleanupFailedImport();
+            return res.status(400).json({
+                success: false,
+                error: {
+                    code: 'INVALID_PROJECT_CONFIG',
+                    message: 'Imported application failed OpsPilot validation. Ensure Node.js (package.json + package-lock.json) or Python (requirements.txt), a Dockerfile, and at least one deployment target (docker-compose.yml, Kubernetes manifests, or Ansible playbook/role) are present.',
+                    details: validation.errors
+                }
+            });
+        }
+
+        const cfg = validation.config;
+        const project = await persistProjectRecord({
+            cfg,
+            relativeConfigPath: targetRelConfigPath,
+            name: input.name || cfg.metadata.name,
+            description: input.description,
+            userId: req.user.id,
+            ipAddress: req.ip,
+            auditAction: 'project.imported',
+            extraAuditMetadata: {
+                importMode: input.mode,
+                ...(input.githubUrl ? { githubUrl: input.githubUrl } : {})
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            importMode: input.mode,
+            discovery,
+            validation,
+            project
+        });
+    } catch (error) {
+        cleanupFailedImport();
+        if (error.code === '23505') {
+            return res.status(409).json({
+                success: false,
+                error: {
+                    code: 'PROJECT_EXISTS',
+                    message: 'A project with this slug is already registered.'
+                }
+            });
+        }
+        return res.status(400).json({
+            success: false,
+            error: {
+                code: 'IMPORT_FAILED',
+                message: error.message
+            }
+        });
     }
 }
 
@@ -519,10 +710,12 @@ async function validateRegisteredProject(req, res, next) {
 module.exports = {
     discoverSchema,
     createProjectSchema,
+    importProjectSchema,
     updateProjectSchema,
     updateEnvironmentSchema,
     discoverProject,
     registerProject,
+    importProject,
     listProjects,
     getProject,
     updateProject,

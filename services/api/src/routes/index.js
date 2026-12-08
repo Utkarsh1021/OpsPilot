@@ -73,6 +73,7 @@ function createRouter() {
 
     // Projects
     router.post('/api/projects/discover', authenticate, requireRole('developer', 'devops', 'admin'), validateBody(projectCtrl.discoverSchema), projectCtrl.discoverProject);
+    router.post('/api/projects/import', authenticate, requireRole('developer', 'devops', 'admin'), validateBody(projectCtrl.importProjectSchema), projectCtrl.importProject);
     router.post('/api/projects', authenticate, requireRole('developer', 'devops', 'admin'), validateBody(projectCtrl.createProjectSchema), projectCtrl.registerProject);
     router.get('/api/projects', authenticate, projectCtrl.listProjects);
     router.get('/api/projects/:id', authenticate, projectCtrl.getProject);

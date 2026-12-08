@@ -1,0 +1,13 @@
+environment: production
+requiresApproval: true
+defaultComposeSuffix: prod
+healthCheck:
+  attempts: 15
+  intervalMs: 2000
+  timeoutMs: 5000
+policy:
+  allowMutableTags: false
+  autoRollbackOnHealthFailure: true
+  allowedApproverRoles:
+    - devops
+    - admin

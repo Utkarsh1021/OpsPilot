@@ -81,6 +81,26 @@ function validateProjectConfig(configPath) {
     const errors = [];
     const spec = config.spec;
 
+    if (spec.health.baseUrl !== undefined) {
+        try {
+            const healthUrl = new URL(spec.health.baseUrl);
+
+            if (!["http:", "https:"].includes(healthUrl.protocol)) {
+                errors.push("Health baseUrl must use HTTP or HTTPS");
+            }
+
+            if (healthUrl.username || healthUrl.password) {
+                errors.push("Health baseUrl must not contain credentials");
+            }
+
+            if (healthUrl.search || healthUrl.hash) {
+                errors.push("Health baseUrl must not contain query parameters or fragments");
+            }
+        } catch {
+            errors.push("Health baseUrl must be a valid URL");
+        }
+    }
+
     function checkPath(relativePath, description, baseDirectory = REPO_ROOT, boundaryDirectory = REPO_ROOT, expectedType = "file") {
         try {
             const resolvedPath = resolveExistingInside(

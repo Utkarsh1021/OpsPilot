@@ -1,0 +1,10 @@
+environment: staging
+requiresApproval: false
+defaultComposeSuffix: staging
+healthCheck:
+  attempts: 12
+  intervalMs: 2000
+  timeoutMs: 3000
+policy:
+  allowMutableTags: false
+  autoRollbackOnHealthFailure: true

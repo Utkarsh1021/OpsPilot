@@ -1,15 +1,26 @@
 # OpsPilot
 
-### Local DevOps automation platform for TaskFlow
+### Automated Infrastructure Provisioning, Configuration Management, CI/CD, Release Orchestration & Monitoring Platform
 
-OpsPilot is a hands-on DevOps lab that brings together infrastructure provisioning, configuration management, containerization, CI/CD, Kubernetes orchestration, and monitoring around a Node.js TaskFlow REST API.
+OpsPilot is a centralized, self-service DevOps automation platform alongside the reference **TaskFlow** (`apps/backend-node`) and **FastAPI Demo** (`apps/fastapi-demo`) applications.
 
-The repository contains two related parts:
+It consists of:
 
-- **TaskFlow application:** an Express API backed by PostgreSQL, packaged as a Docker image and deployed with Docker Compose or Kubernetes.
-- **OpsPilot infrastructure:** Terraform, Ansible, Puppet, Jenkins, Nagios, Prometheus, Grafana, Blackbox Exporter, and Kubernetes configurations used to automate and observe the application.
+- **Control Plane UI (`apps/frontend`)**: React + TypeScript + Vite + Tailwind CSS dashboard for project onboarding, builds, multi-environment deployments, rollbacks, approvals, infrastructure runs, Kubernetes management, monitoring, logs, audit, and RBAC settings.
+- **Platform Backend & Worker (`services/api`, `services/worker`, `database/`)**: Express 5 + PostgreSQL 16 + JWT/RBAC + Zod API with an asynchronous `FOR UPDATE SKIP LOCKED` background execution worker.
+- **Reusable Automation Engines (`engine/`)**: Configuration validation (`project-config`), safe Docker builds (`docker-build`), image ownership/inspection (`image-management`, `image-lifecycle`), HTTP health verification (`health`), Compose deployment (`docker-compose`), previous-image discovery & rollback (`rollback`), and transactional release orchestration (`orchestrator`).
+- **Infrastructure & Observability (`infrastructure/`)**: Terraform, Ansible, Puppet, Kubernetes/Kustomize, Helm chart, Jenkins CI/CD (`Jenkinsfile`, `Jenkinsfile.validation`), Prometheus, Grafana, and Nagios Core.
 
-> **Deployment scope:** The verified environment is a local Windows 11 + WSL2 Ubuntu + Docker Desktop setup. The current repository does not implement the previously proposed Cloudflare public deployment. Kubernetes is running locally through Docker Desktop Kubernetes. This is a demonstrable DevOps lab, not a claim of production cloud hosting or multi-node high availability.
+### Platform Documentation
+
+- [Architecture](docs/architecture.md) & [System Design](docs/system-design.md) (with architecture, data-flow, ER, CI/CD, and rollback diagrams)
+- [API Reference](docs/api-reference.md)
+- [Installation Guide](docs/installation.md) & [Deployment Guide](docs/deployment.md)
+- [Security](docs/security.md) & [Monitoring](docs/monitoring.md)
+- [User Guide](docs/user-guide.md), [Development Guide](docs/development-guide.md) & [Troubleshooting](docs/troubleshooting.md)
+- [Project Progress Log](docs/PROJECT_PROGRESS.md)
+
+> **Deployment scope:** Verified locally on Windows 11 + WSL2 Ubuntu 24.04 + Docker Desktop (with Docker Desktop Kubernetes). Platform Compose (`docker-compose.yml`) and Kubernetes/Helm manifests are prepared for cloud VM deployment, while remote cloud hosting has not been provisioned from this workspace.
 
 ---
 

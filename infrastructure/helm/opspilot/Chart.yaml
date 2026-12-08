@@ -1,0 +1,6 @@
+apiVersion: v2
+name: opspilot
+description: Helm chart for deploying the OpsPilot DevOps Automation Platform (API + Frontend)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

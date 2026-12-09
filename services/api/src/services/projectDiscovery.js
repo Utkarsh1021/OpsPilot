@@ -4,6 +4,53 @@ const YAML = require('yaml');
 const { resolveInsideRepo } = require('../utils/paths');
 const { REPO_ROOT } = require('../config/env');
 
+const IGNORE_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', '.next', 'target', 'build']);
+const COMPOSE_NAMES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
+const DOCKERFILE_NAMES = ['Dockerfile', 'Dockerfile.prod', 'Dockerfile.production', 'docker/Dockerfile'];
+const K8S_DIR_NAMES = ['k8s', 'kubernetes', 'manifests', 'deploy/k8s'];
+const PREFERRED_APP_DIRS = ['backend', 'api', 'server', 'app', 'frontend', 'web', 'client'];
+
+function findNestedFiles(rootDir, maxDepth = 3) {
+    const results = [];
+    function walk(currentDir, relPrefix, depth) {
+        if (depth > maxDepth) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(currentDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (IGNORE_DIRS.has(entry.name)) continue;
+            const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            const full = path.join(currentDir, entry.name);
+            if (entry.isDirectory()) {
+                results.push({ type: 'dir', rel, full });
+                walk(full, rel, depth + 1);
+            } else if (entry.isFile()) {
+                results.push({ type: 'file', rel, full });
+            }
+        }
+    }
+    walk(rootDir, '', 0);
+    return results;
+}
+
+function hasManifestInDir(dirAbs) {
+    const names = ['package.json', 'requirements.txt', 'pyproject.toml', 'pom.xml', 'build.gradle', 'build.gradle.kts'];
+    return names.some((n) => fs.existsSync(path.join(dirAbs, n)));
+}
+
+function findDockerfileInDir(dirAbs) {
+    for (const candidate of DOCKERFILE_NAMES) {
+        const full = path.join(dirAbs, candidate);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
 function detectProjectFromSource(sourcePath) {
     const absoluteSource = resolveInsideRepo(sourcePath, { mustExist: true });
     const stats = fs.statSync(absoluteSource);
@@ -11,8 +58,114 @@ function detectProjectFromSource(sourcePath) {
         throw new Error(`Source path is not a directory: ${sourcePath}`);
     }
 
-    const files = fs.readdirSync(absoluteSource);
-    const hasFile = (name) => files.includes(name);
+    const normalizedRootSource = sourcePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const tree = findNestedFiles(absoluteSource, 3);
+    const filesInTree = tree.filter((item) => item.type === 'file');
+    const dirsInTree = tree.filter((item) => item.type === 'dir');
+
+    // Determine effective application directory (supports monorepos & nested apps)
+    let effectiveRelSubdir = '';
+    if (!hasManifestInDir(absoluteSource)) {
+        const candidateDirs = dirsInTree
+            .filter((d) => hasManifestInDir(d.full))
+            .sort((a, b) => {
+                const aScore = (findDockerfileInDir(a.full) ? 10 : 0) + (PREFERRED_APP_DIRS.includes(path.basename(a.rel)) ? 5 : 0);
+                const bScore = (findDockerfileInDir(b.full) ? 10 : 0) + (PREFERRED_APP_DIRS.includes(path.basename(b.rel)) ? 5 : 0);
+                return bScore - aScore || a.rel.split('/').length - b.rel.split('/').length;
+            });
+        if (candidateDirs.length > 0) {
+            effectiveRelSubdir = candidateDirs[0].rel;
+        }
+    }
+
+    const effectiveSourceAbs = effectiveRelSubdir ? path.join(absoluteSource, effectiveRelSubdir) : absoluteSource;
+    const effectiveSourcePath = effectiveRelSubdir ? `${normalizedRootSource}/${effectiveRelSubdir}` : normalizedRootSource;
+
+    const appFiles = fs.readdirSync(effectiveSourceAbs);
+    const hasAppFile = (name) => appFiles.includes(name);
+    const hasRootFile = (name) => fs.existsSync(path.join(absoluteSource, name));
+
+    // Locate Compose file (prefer root, fallback to nested)
+    let composeFile = null;
+    for (const cname of COMPOSE_NAMES) {
+        if (hasRootFile(cname)) {
+            composeFile = path.posix.join(normalizedRootSource, cname);
+            break;
+        }
+    }
+    if (!composeFile) {
+        const nestedCompose = filesInTree.find((f) => COMPOSE_NAMES.includes(path.basename(f.rel)));
+        if (nestedCompose) {
+            composeFile = path.posix.join(normalizedRootSource, nestedCompose.rel);
+        }
+    }
+
+    // Locate Kubernetes manifests directory
+    let kubernetesDir = null;
+    for (const candidate of K8S_DIR_NAMES) {
+        const full = path.join(absoluteSource, candidate);
+        if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+            kubernetesDir = path.posix.join(normalizedRootSource, candidate);
+            break;
+        }
+    }
+    if (!kubernetesDir) {
+        const nestedK8s = dirsInTree.find((d) => ['k8s', 'kubernetes', 'manifests'].includes(path.basename(d.rel)));
+        if (nestedK8s) {
+            kubernetesDir = path.posix.join(normalizedRootSource, nestedK8s.rel);
+        }
+    }
+
+    // Locate Ansible playbook & role
+    let ansiblePlaybook = null;
+    let ansibleRole = null;
+    for (const pb of ['ansible/playbook.yml', 'ansible/deploy.yml', 'playbook.yml', 'deploy.yml']) {
+        if (hasRootFile(pb)) {
+            ansiblePlaybook = path.posix.join(normalizedRootSource, pb);
+            break;
+        }
+    }
+    for (const rolesRoot of ['ansible/roles', 'roles']) {
+        const fullRoles = path.join(absoluteSource, rolesRoot);
+        if (fs.existsSync(fullRoles) && fs.statSync(fullRoles).isDirectory()) {
+            const subDirs = fs.readdirSync(fullRoles, { withFileTypes: true }).filter((d) => d.isDirectory());
+            if (subDirs.length > 0) {
+                ansibleRole = path.posix.join(normalizedRootSource, rolesRoot, subDirs[0].name);
+                break;
+            }
+        }
+    }
+
+    // Locate Dockerfile inside effective source directory (or nested fallback)
+    let dockerfileRel = findDockerfileInDir(effectiveSourceAbs);
+    if (!dockerfileRel) {
+        const nestedDf = filesInTree.find((f) => path.basename(f.rel).startsWith('Dockerfile'));
+        if (nestedDf && (!effectiveRelSubdir || nestedDf.rel.startsWith(`${effectiveRelSubdir}/`))) {
+            dockerfileRel = effectiveRelSubdir
+                ? nestedDf.rel.slice(effectiveRelSubdir.length + 1)
+                : nestedDf.rel;
+        }
+    }
+
+    const detectedFiles = {
+        dockerfile: dockerfileRel,
+        composeFile,
+        kubernetesDir,
+        ansiblePlaybook,
+        ansibleRole,
+        packageJson: hasAppFile('package.json'),
+        packageLock: hasAppFile('package-lock.json') || hasRootFile('package-lock.json'),
+        pnpmLock: hasAppFile('pnpm-lock.yaml') || hasRootFile('pnpm-lock.yaml'),
+        yarnLock: hasAppFile('yarn.lock') || hasRootFile('yarn.lock'),
+        tsconfig: hasAppFile('tsconfig.json'),
+        requirementsTxt: hasAppFile('requirements.txt'),
+        pyprojectToml: hasAppFile('pyproject.toml'),
+        poetryLock: hasAppFile('poetry.lock'),
+        uvLock: hasAppFile('uv.lock'),
+        pomXml: hasAppFile('pom.xml'),
+        buildGradle: hasAppFile('build.gradle') || hasAppFile('build.gradle.kts'),
+        monorepo: Boolean(effectiveRelSubdir) || hasRootFile('pnpm-workspace.yaml') || hasRootFile('turbo.json')
+    };
 
     let runtime = {
         language: 'unknown',
@@ -20,84 +173,40 @@ function detectProjectFromSource(sourcePath) {
         packageManager: 'unknown'
     };
 
-    const normalizedSource = sourcePath.replace(/\\/g, '/').replace(/\/+$/, '');
-    const composeFile = hasFile('docker-compose.yml')
-        ? path.posix.join(normalizedSource, 'docker-compose.yml')
-        : hasFile('compose.yaml')
-            ? path.posix.join(normalizedSource, 'compose.yaml')
-            : null;
-
-    const k8sCandidates = ['k8s', 'kubernetes', 'manifests', 'deploy/k8s'];
-    let kubernetesDir = null;
-    for (const candidate of k8sCandidates) {
-        const full = path.join(absoluteSource, candidate);
-        if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
-            kubernetesDir = path.posix.join(normalizedSource, candidate);
-            break;
-        }
-    }
-
-    let ansiblePlaybook = null;
-    let ansibleRole = null;
-    const playbookCandidates = ['ansible/playbook.yml', 'ansible/deploy.yml', 'playbook.yml', 'deploy.yml'];
-    for (const pb of playbookCandidates) {
-        const fullPb = path.join(absoluteSource, pb);
-        if (fs.existsSync(fullPb) && fs.statSync(fullPb).isFile()) {
-            ansiblePlaybook = path.posix.join(normalizedSource, pb);
-            break;
-        }
-    }
-    const rolesRootCandidates = ['ansible/roles', 'roles'];
-    for (const rolesRoot of rolesRootCandidates) {
-        const fullRoles = path.join(absoluteSource, rolesRoot);
-        if (fs.existsSync(fullRoles) && fs.statSync(fullRoles).isDirectory()) {
-            const subDirs = fs.readdirSync(fullRoles, { withFileTypes: true }).filter((d) => d.isDirectory());
-            if (subDirs.length > 0) {
-                ansibleRole = path.posix.join(normalizedSource, rolesRoot, subDirs[0].name);
-                break;
-            }
-        }
-    }
-
-    const detectedFiles = {
-        dockerfile: hasFile('Dockerfile') ? 'Dockerfile' : null,
-        composeFile,
-        kubernetesDir,
-        ansiblePlaybook,
-        ansibleRole,
-        packageJson: hasFile('package.json'),
-        packageLock: hasFile('package-lock.json'),
-        requirementsTxt: hasFile('requirements.txt'),
-        pomXml: hasFile('pom.xml'),
-        buildGradle: hasFile('build.gradle') || hasFile('build.gradle.kts')
-    };
-
     let suggestedName = path.basename(absoluteSource);
     let suggestedSlug = suggestedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'app';
     let detectedPort = null;
+    let isTypeScript = detectedFiles.tsconfig;
 
     if (detectedFiles.packageJson) {
+        const pkgMgr = detectedFiles.pnpmLock ? 'pnpm' : detectedFiles.yarnLock ? 'yarn' : 'npm';
         runtime = {
             language: 'node',
             version: '22',
-            packageManager: hasFile('yarn.lock') ? 'yarn' : hasFile('pnpm-lock.yaml') ? 'pnpm' : 'npm'
+            packageManager: pkgMgr
         };
         try {
-            const pkg = JSON.parse(fs.readFileSync(path.join(absoluteSource, 'package.json'), 'utf8'));
+            const pkg = JSON.parse(fs.readFileSync(path.join(effectiveSourceAbs, 'package.json'), 'utf8'));
             if (pkg.engines?.node) {
                 runtime.version = String(pkg.engines.node).replace(/[^0-9.]/g, '') || '22';
             }
             if (pkg.name) {
                 suggestedSlug = String(pkg.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || suggestedSlug;
             }
+            if (pkg.dependencies?.typescript || pkg.devDependencies?.typescript) {
+                isTypeScript = true;
+            }
+            if (pkg.workspaces) {
+                detectedFiles.monorepo = true;
+            }
         } catch {
             // Keep defaults if package.json cannot be parsed
         }
-    } else if (detectedFiles.requirementsTxt || hasFile('pyproject.toml')) {
+    } else if (detectedFiles.requirementsTxt || detectedFiles.pyprojectToml) {
         runtime = {
             language: 'python',
             version: '3.12',
-            packageManager: hasFile('poetry.lock') ? 'poetry' : 'pip'
+            packageManager: detectedFiles.uvLock ? 'uv' : detectedFiles.poetryLock ? 'poetry' : 'pip'
         };
     } else if (detectedFiles.pomXml || detectedFiles.buildGradle) {
         runtime = {
@@ -107,8 +216,8 @@ function detectProjectFromSource(sourcePath) {
         };
     }
 
-    if (detectedFiles.dockerfile) {
-        const dockerfileText = fs.readFileSync(path.join(absoluteSource, detectedFiles.dockerfile), 'utf8');
+    if (dockerfileRel) {
+        const dockerfileText = fs.readFileSync(path.join(effectiveSourceAbs, dockerfileRel), 'utf8');
         const exposeMatch = /^EXPOSE\s+(\d+)/m.exec(dockerfileText);
         if (exposeMatch) {
             detectedPort = Number(exposeMatch[1]);
@@ -130,15 +239,9 @@ function detectProjectFromSource(sourcePath) {
     }
 
     const targets = [];
-    if (detectedFiles.composeFile) {
-        targets.push('compose');
-    }
-    if (detectedFiles.kubernetesDir) {
-        targets.push('kubernetes');
-    }
-    if (detectedFiles.ansiblePlaybook && detectedFiles.ansibleRole) {
-        targets.push('ansible');
-    }
+    if (detectedFiles.composeFile) targets.push('compose');
+    if (detectedFiles.kubernetesDir) targets.push('kubernetes');
+    if (detectedFiles.ansiblePlaybook && detectedFiles.ansibleRole) targets.push('ansible');
 
     const suggestedConfig = {
         apiVersion: 'opspilot.io/v1alpha1',
@@ -149,11 +252,11 @@ function detectProjectFromSource(sourcePath) {
         },
         spec: {
             source: {
-                path: sourcePath.replace(/\\/g, '/')
+                path: effectiveSourcePath
             },
             runtime,
             build: {
-                dockerfile: detectedFiles.dockerfile || 'Dockerfile',
+                dockerfile: dockerfileRel || 'Dockerfile',
                 context: '.',
                 image: {
                     repository: `opspilot-${suggestedSlug}`
@@ -193,8 +296,10 @@ function detectProjectFromSource(sourcePath) {
     };
 
     return {
-        sourcePath: sourcePath.replace(/\\/g, '/'),
+        sourcePath: effectiveSourcePath,
+        rootSourcePath: normalizedRootSource,
         runtime,
+        isTypeScript,
         detectedFiles,
         detectedPort,
         composeService,

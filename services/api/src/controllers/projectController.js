@@ -60,7 +60,7 @@ const importProjectSchema = z.object({
     githubUrl: z.string().trim().url().max(500).optional(),
     branch: z.string().trim().max(120).optional(),
     subdirectory: z.string().trim().max(300).optional(),
-    files: z.array(importedFileSchema).min(1).max(500).optional(),
+    files: z.array(importedFileSchema).min(1).max(2000).optional(),
     name: z.string().trim().min(1).max(150).optional(),
     slug: z.string().trim().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
     description: z.string().max(1000).optional(),

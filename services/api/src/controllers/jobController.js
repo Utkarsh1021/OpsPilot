@@ -1,8 +1,9 @@
+const crypto = require('node:crypto');
 const { z } = require('zod');
 const pool = require('../config/db');
 const { parsePagination } = require('../utils/pagination');
 const { recordAuditEvent } = require('../utils/audit');
-const { isGlobalOperator, canAccessProject } = require('../utils/authorization');
+const { isGlobalOperator, canAccessProject, canMutateProject } = require('../utils/authorization');
 
 const reviewSchema = z.object({
     note: z.string().max(500).optional()
@@ -92,12 +93,36 @@ async function getJob(req, res, next) {
 async function cancelJob(req, res, next) {
     try {
         const { id } = req.params;
+        const jobMeta = await pool.query(
+            `SELECT j.*, p.created_by AS project_created_by
+             FROM jobs j
+             LEFT JOIN projects p ON p.id = j.project_id
+             WHERE j.id = $1`,
+            [id]
+        );
+
+        if (jobMeta.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                error: { code: 'NOT_FOUND', message: 'Job not found.' }
+            });
+        }
+
+        const existingJob = jobMeta.rows[0];
+        if (!isGlobalOperator(req.user) && !canMutateProject(req.user, existingJob) && existingJob.requested_by !== req.user.id) {
+            return res.status(403).json({
+                success: false,
+                error: { code: 'FORBIDDEN', message: 'You are not authorized to cancel this job.' }
+            });
+        }
+
         const result = await pool.query(
             `UPDATE jobs
              SET status = 'cancelled',
+                 error_message = COALESCE(error_message, 'Cancelled by user.'),
                  completed_at = CURRENT_TIMESTAMP,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $1 AND status IN ('queued', 'awaiting_approval')
+             WHERE id = $1 AND status IN ('queued', 'awaiting_approval', 'running')
              RETURNING *`,
             [id]
         );
@@ -107,27 +132,202 @@ async function cancelJob(req, res, next) {
                 success: false,
                 error: {
                     code: 'CANNOT_CANCEL',
-                    message: 'Job not found or cannot be cancelled in its current state.'
+                    message: 'Job cannot be cancelled in its current state.'
                 }
             });
         }
 
-        await pool.query("UPDATE builds SET status = 'cancelled' WHERE job_id = $1 AND status = 'queued'", [id]);
-        await pool.query("UPDATE deployments SET status = 'cancelled' WHERE job_id = $1 AND status IN ('queued', 'awaiting_approval')", [id]);
-        await pool.query("UPDATE infrastructure_runs SET status = 'cancelled' WHERE job_id = $1 AND status IN ('queued', 'awaiting_approval')", [id]);
+        await pool.query("UPDATE builds SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'running')", [id]);
+        await pool.query("UPDATE deployments SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'awaiting_approval', 'running')", [id]);
+        await pool.query("UPDATE infrastructure_runs SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'awaiting_approval', 'running')", [id]);
+        await pool.query(
+            `INSERT INTO job_logs (job_id, level, source, message)
+             VALUES ($1, 'warn', 'api', 'Job cancelled by user request.')`,
+            [id]
+        );
 
         await recordAuditEvent({
             userId: req.user.id,
             action: 'job.cancelled',
             resourceType: 'job',
             resourceId: id,
-            ipAddress: req.ip
+            ipAddress: req.ip,
+            metadata: { previousStatus: existingJob.status, type: existingJob.type }
         });
 
         return res.status(200).json({
             success: true,
             job: result.rows[0]
         });
+    } catch (error) {
+        return next(error);
+    }
+}
+
+async function cancelAllJobs(req, res, next) {
+    try {
+        const params = [];
+        let ownershipFilter = '';
+        if (!isGlobalOperator(req.user)) {
+            params.push(req.user.id);
+            ownershipFilter = `AND (j.requested_by = $1 OR EXISTS (SELECT 1 FROM projects p WHERE p.id = j.project_id AND p.created_by = $1))`;
+        }
+
+        const cancelledRes = await pool.query(
+            `UPDATE jobs j
+             SET status = 'cancelled',
+                 error_message = COALESCE(j.error_message, 'Cancelled by Cancel All request.'),
+                 completed_at = CURRENT_TIMESTAMP,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE j.status IN ('queued', 'awaiting_approval', 'running')
+             ${ownershipFilter}
+             RETURNING j.id, j.type`,
+            params
+        );
+
+        const cancelledIds = cancelledRes.rows.map((r) => r.id);
+        if (cancelledIds.length > 0) {
+            await pool.query("UPDATE builds SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = ANY($1::uuid[]) AND status IN ('queued', 'running')", [cancelledIds]);
+            await pool.query("UPDATE deployments SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = ANY($1::uuid[]) AND status IN ('queued', 'awaiting_approval', 'running')", [cancelledIds]);
+            await pool.query("UPDATE infrastructure_runs SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE job_id = ANY($1::uuid[]) AND status IN ('queued', 'awaiting_approval', 'running')", [cancelledIds]);
+            for (const jobId of cancelledIds) {
+                await pool.query(
+                    `INSERT INTO job_logs (job_id, level, source, message)
+                     VALUES ($1, 'warn', 'api', 'Job cancelled via Cancel All.')`,
+                    [jobId]
+                );
+            }
+        }
+
+        await recordAuditEvent({
+            userId: req.user.id,
+            action: 'jobs.cancelled_all',
+            resourceType: 'job',
+            ipAddress: req.ip,
+            metadata: { cancelledCount: cancelledIds.length, cancelledIds }
+        });
+
+        return res.status(200).json({
+            success: true,
+            cancelledCount: cancelledIds.length,
+            cancelledJobIds: cancelledIds
+        });
+    } catch (error) {
+        return next(error);
+    }
+}
+
+async function retryJob(req, res, next) {
+    try {
+        const { id } = req.params;
+        const origRes = await pool.query(
+            `SELECT j.*, p.created_by AS project_created_by, p.repository, p.runtime_language, p.slug AS project_slug
+             FROM jobs j
+             LEFT JOIN projects p ON p.id = j.project_id
+             WHERE j.id = $1`,
+            [id]
+        );
+
+        if (origRes.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                error: { code: 'NOT_FOUND', message: 'Job not found.' }
+            });
+        }
+
+        const original = origRes.rows[0];
+        if (!isGlobalOperator(req.user) && !canMutateProject(req.user, original) && original.requested_by !== req.user.id) {
+            return res.status(403).json({
+                success: false,
+                error: { code: 'FORBIDDEN', message: 'You are not authorized to retry this job.' }
+            });
+        }
+
+        if (!['failed', 'cancelled'].includes(original.status)) {
+            return res.status(400).json({
+                success: false,
+                error: {
+                    code: 'CANNOT_RETRY',
+                    message: 'Only failed or cancelled jobs can be retried.'
+                }
+            });
+        }
+
+        // Prevent duplicate active execution for the same project + job type
+        const activeDup = await pool.query(
+            `SELECT id, status
+             FROM jobs
+             WHERE type = $1
+               AND status IN ('queued', 'running', 'awaiting_approval')
+               AND (($2::uuid IS NULL AND project_id IS NULL) OR project_id = $2::uuid)
+             LIMIT 1`,
+            [original.type, original.project_id || null]
+        );
+
+        if (activeDup.rows.length > 0) {
+            return res.status(409).json({
+                success: false,
+                error: {
+                    code: 'DUPLICATE_ACTIVE_JOB',
+                    message: `An active '${original.type}' job (${activeDup.rows[0].id}) is already ${activeDup.rows[0].status}.`
+                }
+            });
+        }
+
+        const newJobId = crypto.randomUUID();
+        const nextPayload = { ...(original.payload || {}), retriedFromJobId: original.id };
+        const client = await pool.connect();
+
+        try {
+            await client.query('BEGIN');
+
+            if (original.type === 'build' && original.project_id) {
+                const newBuildId = crypto.randomUUID();
+                nextPayload.buildId = newBuildId;
+                const tag = nextPayload.tag || `retry-${Date.now()}`;
+                const imageRef = nextPayload.imageReference || `${original.repository}:${tag}`;
+                await client.query(
+                    `INSERT INTO builds (id, project_id, job_id, tag, image_reference, runtime, status, created_by)
+                     VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)`,
+                    [newBuildId, original.project_id, newJobId, tag, imageRef, original.runtime_language || 'unknown', req.user.id]
+                );
+            }
+
+            const inserted = await client.query(
+                `INSERT INTO jobs (id, project_id, type, status, payload, requested_by)
+                 VALUES ($1, $2, $3, 'queued', $4::jsonb, $5)
+                 RETURNING *`,
+                [newJobId, original.project_id || null, original.type, JSON.stringify(nextPayload), req.user.id]
+            );
+
+            await client.query(
+                `INSERT INTO job_logs (job_id, level, source, message)
+                 VALUES ($1, 'info', 'api', $2)`,
+                [newJobId, `Retried from job ${original.id} (previous status: ${original.status})`]
+            );
+
+            await client.query('COMMIT');
+
+            await recordAuditEvent({
+                userId: req.user.id,
+                action: 'job.retried',
+                resourceType: 'job',
+                resourceId: newJobId,
+                ipAddress: req.ip,
+                metadata: { originalJobId: original.id, type: original.type }
+            });
+
+            return res.status(202).json({
+                success: true,
+                jobId: newJobId,
+                job: inserted.rows[0]
+            });
+        } catch (dbErr) {
+            await client.query('ROLLBACK');
+            throw dbErr;
+        } finally {
+            client.release();
+        }
     } catch (error) {
         return next(error);
     }
@@ -453,6 +653,8 @@ module.exports = {
     listJobs,
     getJob,
     cancelJob,
+    cancelAllJobs,
+    retryJob,
     getJobLogs,
     listLogs,
     listApprovals,

@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Hammer, RefreshCw, Search, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Hammer, RefreshCw, RotateCcw, Search, Square, Trash2, XCircle } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -44,26 +44,86 @@ export function BuildsPage() {
     result?: ImageCleanupResult | null;
   } | null>(null);
 
-  const fetchJobStatus = async (jobId: string) => {
-    const res = await apiRequest<{ job: JobRecord }>(`/api/jobs/${jobId}`);
+  const pollControllersRef = useRef<Map<string, AbortController>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      for (const controller of pollControllersRef.current.values()) {
+        controller.abort();
+      }
+      pollControllersRef.current.clear();
+    };
+  }, []);
+
+  const createPollController = (id: string) => {
+    pollControllersRef.current.get(id)?.abort();
+    const controller = new AbortController();
+    pollControllersRef.current.set(id, controller);
+    return controller;
+  };
+
+  const fetchJobStatus = async (id: string, signal?: AbortSignal) => {
+    const res = await apiRequest<{ job: JobRecord }>(`/api/jobs/${id}`, { signal });
     return res.job;
   };
 
+  const stopJobProcess = async (jobId: string) => {
+    pollControllersRef.current.get(jobId)?.abort();
+    pollControllersRef.current.delete(jobId);
+    try {
+      await apiRequest(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+      notify('info', `Cancelled job ${jobId.slice(0, 8)}.`);
+      await loadData();
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  };
+
+  const cancelAllProcesses = async () => {
+    for (const controller of pollControllersRef.current.values()) {
+      controller.abort();
+    }
+    pollControllersRef.current.clear();
+    try {
+      const res = await apiRequest<{ cancelledCount: number }>('/api/jobs/cancel-all', { method: 'POST' });
+      notify('info', `Cancelled ${res.cancelledCount} active job(s).`);
+      await loadData();
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  };
+
+  const retryBuildJob = async (jobId: string) => {
+    try {
+      const res = await apiRequest<{ jobId: string }>(`/api/jobs/${jobId}/retry`, { method: 'POST' });
+      notify('success', `Retried build job (${res.jobId.slice(0, 8)}).`);
+      await loadData();
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  };
+
   const refreshImages = async () => {
+    if (imageListJob && (imageListJob.status === 'queued' || imageListJob.status === 'running')) {
+      return;
+    }
     try {
       const enqueueRes = await apiRequest<{ jobId: string; status: string }>('/api/images');
       setImageListJob({ jobId: enqueueRes.jobId, status: enqueueRes.status || 'queued', error: null });
+      const controller = createPollController(enqueueRes.jobId);
 
       const finalJob = await pollJobUntilComplete<{ images: any[] }>(
         fetchJobStatus,
         enqueueRes.jobId,
         {
+          signal: controller.signal,
           onUpdate: (job) => {
             setImageListJob({ jobId: job.id, status: job.status, error: job.error_message || null });
           }
         }
       );
 
+      pollControllersRef.current.delete(enqueueRes.jobId);
       if (finalJob.status === 'succeeded') {
         setImages(finalJob.result?.images || []);
       } else {
@@ -74,6 +134,7 @@ export function BuildsPage() {
         });
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       setImageListJob((prev) => ({
         jobId: prev?.jobId || 'unknown',
         status: 'failed',
@@ -86,21 +147,26 @@ export function BuildsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [projRes, buildRes] = await Promise.all([
+      const [projRes, buildRes, cachedImagesRes] = await Promise.all([
         apiRequest<{ projects: Project[] }>('/api/projects?limit=100'),
-        apiRequest<{ builds: BuildRecord[] }>('/api/builds?limit=30')
+        apiRequest<{ builds: BuildRecord[] }>('/api/builds?limit=30'),
+        apiRequest<{ jobs: JobRecord[] }>('/api/jobs?type=image_list&status=succeeded&limit=1').catch(() => ({ jobs: [] }))
       ]);
       setProjects(projRes.projects || []);
       if (!projectId && projRes.projects?.length) {
         setProjectId(projRes.projects[0].id);
       }
       setBuilds(buildRes.builds || []);
+      const latestImageJob = cachedImagesRes.jobs?.[0];
+      if (latestImageJob?.result?.images) {
+        setImages(latestImageJob.result.images);
+        setImageListJob({ jobId: latestImageJob.id, status: latestImageJob.status, error: null });
+      }
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-    void refreshImages();
   };
 
   useEffect(() => {
@@ -199,13 +265,24 @@ export function BuildsPage() {
             Build versioned Docker images using explicit release tags (mutable :latest tags are disallowed)
           </p>
         </div>
-        <button
-          onClick={loadData}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-900"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canBuild && (
+            <button
+              onClick={cancelAllProcesses}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              Cancel All
+            </button>
+          )}
+          <button
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-900"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {canBuild && (
@@ -279,14 +356,34 @@ export function BuildsPage() {
                     <td className="py-2.5 pr-4 text-xs text-slate-500">{b.duration_ms ? `${b.duration_ms} ms` : '-'}</td>
                     <td className="py-2.5 pr-4 font-mono text-xs text-slate-500">{b.image_id ? b.image_id.slice(0, 19) : '-'}</td>
                     <td className="py-2.5">
-                      {b.job_id && (
-                        <button
-                          onClick={() => viewLogs(b.job_id!)}
-                          className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                        >
-                          View Logs
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {b.job_id && (
+                          <button
+                            onClick={() => viewLogs(b.job_id!)}
+                            className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                          >
+                            View Logs
+                          </button>
+                        )}
+                        {canBuild && b.job_id && (b.status === 'queued' || b.status === 'running') && (
+                          <button
+                            onClick={() => stopJobProcess(b.job_id!)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:underline dark:text-rose-400"
+                          >
+                            <Square className="h-3 w-3" />
+                            Stop
+                          </button>
+                        )}
+                        {canBuild && b.job_id && (b.status === 'failed' || b.status === 'cancelled') && (
+                          <button
+                            onClick={() => retryBuildJob(b.job_id!)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Retry
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -327,6 +424,23 @@ export function BuildsPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {imageListJob && <StatusBadge status={imageListJob.status} />}
+            {canBuild && imageListJob && (imageListJob.status === 'queued' || imageListJob.status === 'running') && (
+              <button
+                onClick={() => stopJobProcess(imageListJob.jobId)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300"
+              >
+                <Square className="h-3 w-3" />
+                Stop Process
+              </button>
+            )}
+            <button
+              onClick={refreshImages}
+              disabled={imageListJob?.status === 'queued' || imageListJob?.status === 'running'}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh Images
+            </button>
             {canCleanup && (
               <>
                 <button

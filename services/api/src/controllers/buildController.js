@@ -189,11 +189,30 @@ async function getBuild(req, res, next) {
 
 async function listImages(req, res, next) {
     try {
-        const jobId = crypto.randomUUID();
         const client = await pool.connect();
 
         try {
             await client.query('BEGIN');
+            const activeRes = await client.query(
+                `SELECT id, status
+                 FROM jobs
+                 WHERE type = 'image_list' AND status IN ('queued', 'running')
+                 ORDER BY created_at DESC
+                 LIMIT 1`
+            );
+
+            if (activeRes.rows.length > 0) {
+                const existing = activeRes.rows[0];
+                await client.query('COMMIT');
+                return res.status(202).json({
+                    success: true,
+                    jobId: existing.id,
+                    status: existing.status,
+                    deduplicated: true
+                });
+            }
+
+            const jobId = crypto.randomUUID();
             await client.query(
                 `INSERT INTO jobs (id, type, status, payload, requested_by)
                  VALUES ($1, 'image_list', 'queued', '{}'::jsonb, $2)`,
@@ -205,18 +224,19 @@ async function listImages(req, res, next) {
                 [jobId]
             );
             await client.query('COMMIT');
+
+            return res.status(202).json({
+                success: true,
+                jobId,
+                status: 'queued',
+                deduplicated: false
+            });
         } catch (dbErr) {
             await client.query('ROLLBACK');
             throw dbErr;
         } finally {
             client.release();
         }
-
-        return res.status(202).json({
-            success: true,
-            jobId,
-            status: 'queued'
-        });
     } catch (error) {
         return next(error);
     }

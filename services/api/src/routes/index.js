@@ -98,8 +98,10 @@ function createRouter() {
 
     // Jobs, Logs & Approvals
     router.get('/api/jobs', authenticate, jobCtrl.listJobs);
+    router.post('/api/jobs/cancel-all', authenticate, requireRole('developer', 'devops', 'admin'), jobCtrl.cancelAllJobs);
     router.get('/api/jobs/:id', authenticate, jobCtrl.getJob);
     router.post('/api/jobs/:id/cancel', authenticate, requireRole('developer', 'devops', 'admin'), jobCtrl.cancelJob);
+    router.post('/api/jobs/:id/retry', authenticate, requireRole('developer', 'devops', 'admin'), jobCtrl.retryJob);
     router.get('/api/jobs/:id/logs', authenticate, jobCtrl.getJobLogs);
     router.get('/api/logs', authenticate, jobCtrl.listLogs);
     router.get('/api/approvals', authenticate, jobCtrl.listApprovals);

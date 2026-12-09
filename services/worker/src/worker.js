@@ -103,25 +103,64 @@ function withTimeout(promise, timeoutMs, jobId) {
     });
 }
 
-async function runOneCycle(pool, deps = {}, customLogger = logger, { jobTimeoutMs = 10 * 60 * 1000 } = {}) {
+async function runOneCycle(pool, deps = {}, customLogger = logger, { jobTimeoutMs = 10 * 60 * 1000, cancelPollMs = 1500 } = {}) {
     const job = await claimNextJob(pool);
     if (!job) {
         return false;
     }
 
+    const abortController = new AbortController();
+    let cancelTimer = null;
+
+    if (deps.watchCancellation !== false && typeof pool.query === 'function') {
+        cancelTimer = setInterval(async () => {
+            try {
+                const statusRes = await pool.query('SELECT status FROM jobs WHERE id = $1', [job.id]);
+                if (statusRes.rows?.[0]?.status === 'cancelled') {
+                    abortController.abort();
+                }
+            } catch {
+                // Ignore transient cancellation poll errors
+            }
+        }, cancelPollMs);
+        if (typeof cancelTimer.unref === 'function') {
+            cancelTimer.unref();
+        }
+    }
+
     try {
-        const result = await withTimeout(processJob(pool, job, deps), jobTimeoutMs, job.id);
+        const result = await withTimeout(
+            processJob(pool, job, { ...deps, signal: abortController.signal }),
+            jobTimeoutMs,
+            job.id
+        );
+        if (abortController.signal.aborted) {
+            return true;
+        }
         await pool.query(
             `UPDATE jobs
              SET status = 'succeeded',
                  result = $1::jsonb,
                  completed_at = CURRENT_TIMESTAMP,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $2`,
+             WHERE id = $2 AND status = 'running'`,
             [JSON.stringify(redactSecrets(result || {})), job.id]
         );
         return true;
     } catch (error) {
+        if (abortController.signal.aborted || error.name === 'AbortError') {
+            customLogger.warn('Background job cancelled during execution', { jobId: job.id, type: job.type });
+            await pool.query("UPDATE builds SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'running')", [job.id]);
+            await pool.query("UPDATE deployments SET status = 'cancelled', completed_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'running')", [job.id]);
+            await pool.query("UPDATE infrastructure_runs SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE job_id = $1 AND status IN ('queued', 'running')", [job.id]);
+            await pool.query(
+                `INSERT INTO job_logs (job_id, level, source, message)
+                 VALUES ($1, 'warn', 'worker', 'Job execution aborted after cancellation request.')`,
+                [job.id]
+            );
+            return true;
+        }
+
         customLogger.error('Background job failed', {
             jobId: job.id,
             type: job.type,
@@ -133,10 +172,14 @@ async function runOneCycle(pool, deps = {}, customLogger = logger, { jobTimeoutM
                  error_message = $1,
                  completed_at = CURRENT_TIMESTAMP,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $2`,
+             WHERE id = $2 AND status = 'running'`,
             [redactSecrets(error.message), job.id]
         );
         return true;
+    } finally {
+        if (cancelTimer) {
+            clearInterval(cancelTimer);
+        }
     }
 }
 

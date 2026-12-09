@@ -317,11 +317,11 @@ test("rejects a Python project missing requirements.txt", () => {
 
 test("rejects Node.js projects configured with an unsupported package manager", () => {
     testWithModifiedConfig(
-        [["packageManager: npm", "packageManager: yarn"]],
+        [["packageManager: npm", "packageManager: bun"]],
         result => {
             assert.equal(result.valid, false);
             assert.ok(result.errors.some(error =>
-                error.message.includes("Node.js projects currently require npm")
+                error.message.includes("Unsupported Node.js package manager")
             ));
         }
     );
@@ -336,7 +336,7 @@ test("rejects Python projects configured with an unsupported package manager", (
     const original = fs.readFileSync(pythonConfig, "utf8");
     const modified = original.replace(
         "packageManager: pip",
-        "packageManager: poetry"
+        "packageManager: conda"
     );
 
     const tempDir = fs.mkdtempSync(
@@ -351,7 +351,7 @@ test("rejects Python projects configured with an unsupported package manager", (
 
         assert.equal(result.valid, false);
         assert.ok(result.errors.some(error =>
-            error.message.includes("Python projects currently require pip")
+            error.message.includes("Unsupported Python package manager")
         ));
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });

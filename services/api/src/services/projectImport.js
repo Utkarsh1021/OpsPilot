@@ -6,7 +6,7 @@ const { REPO_ROOT } = require('../config/env');
 const { resolveInsideRepo } = require('../utils/paths');
 
 const IMPORT_BASE_REL = 'apps/imported';
-const MAX_IMPORT_FILES = 500;
+const MAX_IMPORT_FILES = 2000;
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MB decoded payload limit
 const GITHUB_PATH_PATTERN = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,120}$/;

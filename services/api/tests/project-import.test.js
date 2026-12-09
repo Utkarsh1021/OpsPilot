@@ -109,6 +109,43 @@ test('detectProjectFromSource detects Kubernetes manifests directory when Compos
     }
 });
 
+test('detectProjectFromSource supports pnpm TypeScript monorepo nested apps and Java Maven/Gradle', () => {
+    const monoRoot = path.resolve(__dirname, '../../../apps/imported/__test-mono-pnpm');
+    const javaRoot = path.resolve(__dirname, '../../../apps/imported/__test-java-maven');
+    removeDirectorySafe(monoRoot);
+    removeDirectorySafe(javaRoot);
+    try {
+        fs.mkdirSync(path.join(monoRoot, 'backend'), { recursive: true });
+        fs.writeFileSync(path.join(monoRoot, 'docker-compose.yml'), 'services:\n  api:\n    build: ./backend\n');
+        fs.writeFileSync(path.join(monoRoot, 'pnpm-workspace.yaml'), 'packages:\n  - backend\n');
+        fs.writeFileSync(path.join(monoRoot, 'backend/package.json'), JSON.stringify({ name: 'gridwatch-api', devDependencies: { typescript: '^5.0.0' } }));
+        fs.writeFileSync(path.join(monoRoot, 'backend/pnpm-lock.yaml'), 'lockfileVersion: "9.0"\n');
+        fs.writeFileSync(path.join(monoRoot, 'backend/tsconfig.json'), '{}');
+        fs.writeFileSync(path.join(monoRoot, 'backend/Dockerfile'), 'FROM node:22-alpine\nEXPOSE 4000\n');
+
+        const mono = detectProjectFromSource('apps/imported/__test-mono-pnpm');
+        assert.equal(mono.sourcePath, 'apps/imported/__test-mono-pnpm/backend');
+        assert.equal(mono.runtime.language, 'node');
+        assert.equal(mono.runtime.packageManager, 'pnpm');
+        assert.equal(mono.isTypeScript, true);
+        assert.equal(mono.detectedFiles.monorepo, true);
+        assert.equal(mono.detectedFiles.composeFile, 'apps/imported/__test-mono-pnpm/docker-compose.yml');
+
+        fs.mkdirSync(javaRoot, { recursive: true });
+        fs.writeFileSync(path.join(javaRoot, 'pom.xml'), '<project></project>');
+        fs.writeFileSync(path.join(javaRoot, 'Dockerfile'), 'FROM eclipse-temurin:21-jre\nEXPOSE 8080\n');
+        fs.writeFileSync(path.join(javaRoot, 'docker-compose.yml'), 'services:\n  app:\n    build: .\n');
+
+        const java = detectProjectFromSource('apps/imported/__test-java-maven');
+        assert.equal(java.runtime.language, 'java');
+        assert.equal(java.runtime.packageManager, 'maven');
+        assert.equal(java.detectedPort, 8080);
+    } finally {
+        removeDirectorySafe(monoRoot);
+        removeDirectorySafe(javaRoot);
+    }
+});
+
 test('POST /api/projects/import imports valid Node.js files and rejects incomplete apps', async () => {
     const originalQuery = pool.query.bind(pool);
     const originalConnect = pool.connect.bind(pool);

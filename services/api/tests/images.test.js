@@ -51,6 +51,29 @@ test('GET /api/images requires authentication and enqueues image_list job with H
     assert.ok(inserted.some(q => q.sql.includes("VALUES ($1, 'image_list', 'queued'")));
 });
 
+test('GET /api/images deduplicates active queued/running image_list job', async (t) => {
+    const existingId = '22222222-2222-4222-8222-222222222222';
+    t.mock.method(pool, 'connect', async () => ({
+        query: async (sql) => {
+            if (sql.includes("WHERE type = 'image_list' AND status IN ('queued', 'running')")) {
+                return { rows: [{ id: existingId, status: 'running' }] };
+            }
+            return { rows: [] };
+        },
+        release() {}
+    }));
+
+    const token = makeToken('viewer');
+    const res = await request(app)
+        .get('/api/images')
+        .set('Authorization', `Bearer ${token}`);
+
+    assert.equal(res.status, 202);
+    assert.equal(res.body.jobId, existingId);
+    assert.equal(res.body.status, 'running');
+    assert.equal(res.body.deduplicated, true);
+});
+
 test('POST /api/images/cleanup enforces RBAC, defaults dryRun to true, and supports explicit dryRun: false', async (t) => {
     const devToken = makeToken('developer');
     const forbiddenRes = await request(app)

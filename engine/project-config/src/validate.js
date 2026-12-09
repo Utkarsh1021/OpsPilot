@@ -162,19 +162,64 @@ function validateProjectConfig(configPath) {
         const runtime = spec.runtime;
 
         if (runtime.language === "node") {
-            if (runtime.packageManager !== "npm") {
-                errors.push("Node.js projects currently require npm");
+            const nodeLockfiles = {
+                npm: "package-lock.json",
+                pnpm: "pnpm-lock.yaml",
+                yarn: "yarn.lock"
+            };
+            const expectedLockfile = nodeLockfiles[runtime.packageManager];
+            if (!expectedLockfile) {
+                errors.push(`Unsupported Node.js package manager: ${runtime.packageManager} (expected npm, pnpm, or yarn)`);
             } else {
                 checkPath("package.json", "Node.js package manifest", sourceDirectory, sourceDirectory);
-                checkPath("package-lock.json", "Node.js lockfile", sourceDirectory, sourceDirectory);
+                // Allow lockfile in sourceDirectory or parent monorepo root (still inside REPO_ROOT)
+                const localLock = path.resolve(sourceDirectory, expectedLockfile);
+                const parentLock = path.resolve(sourceDirectory, "..", expectedLockfile);
+                if (!fs.existsSync(localLock) && isInsideDirectory(REPO_ROOT, parentLock) && fs.existsSync(parentLock)) {
+                    checkPath(expectedLockfile, "Node.js lockfile", path.dirname(parentLock), REPO_ROOT);
+                } else {
+                    checkPath(expectedLockfile, "Node.js lockfile", sourceDirectory, sourceDirectory);
+                }
             }
         }
 
         if (runtime.language === "python") {
-            if (runtime.packageManager !== "pip") {
-                errors.push("Python projects currently require pip");
+            if (runtime.packageManager === "pip") {
+                if (fs.existsSync(path.join(sourceDirectory, "requirements.txt"))) {
+                    checkPath("requirements.txt", "Python requirements file", sourceDirectory, sourceDirectory);
+                } else if (fs.existsSync(path.join(sourceDirectory, "pyproject.toml"))) {
+                    checkPath("pyproject.toml", "Python project manifest", sourceDirectory, sourceDirectory);
+                } else {
+                    checkPath("requirements.txt", "Python requirements file", sourceDirectory, sourceDirectory);
+                }
+            } else if (runtime.packageManager === "poetry") {
+                if (fs.existsSync(path.join(sourceDirectory, "poetry.lock"))) {
+                    checkPath("poetry.lock", "Poetry lockfile", sourceDirectory, sourceDirectory);
+                } else {
+                    checkPath("pyproject.toml", "Poetry project manifest", sourceDirectory, sourceDirectory);
+                }
+            } else if (runtime.packageManager === "uv") {
+                if (fs.existsSync(path.join(sourceDirectory, "uv.lock"))) {
+                    checkPath("uv.lock", "uv lockfile", sourceDirectory, sourceDirectory);
+                } else {
+                    checkPath("pyproject.toml", "uv project manifest", sourceDirectory, sourceDirectory);
+                }
             } else {
-                checkPath("requirements.txt", "Python requirements file", sourceDirectory, sourceDirectory);
+                errors.push(`Unsupported Python package manager: ${runtime.packageManager} (expected pip, poetry, or uv)`);
+            }
+        }
+
+        if (runtime.language === "java") {
+            if (runtime.packageManager === "maven") {
+                checkPath("pom.xml", "Maven POM file", sourceDirectory, sourceDirectory);
+            } else if (runtime.packageManager === "gradle") {
+                if (fs.existsSync(path.join(sourceDirectory, "build.gradle.kts"))) {
+                    checkPath("build.gradle.kts", "Gradle Kotlin build file", sourceDirectory, sourceDirectory);
+                } else {
+                    checkPath("build.gradle", "Gradle build file", sourceDirectory, sourceDirectory);
+                }
+            } else {
+                errors.push(`Unsupported Java package manager: ${runtime.packageManager} (expected maven or gradle)`);
             }
         }
     }

@@ -93,19 +93,39 @@ export function ProjectsPage() {
   };
 
   const importPreflight = useMemo(() => {
-    const paths = new Set(importedFiles.map((f) => f.path));
-    const hasNode = paths.has('package.json') && paths.has('package-lock.json');
-    const hasPython = paths.has('requirements.txt');
-    const hasDockerfile = paths.has('Dockerfile');
-    const hasCompose = paths.has('docker-compose.yml') || paths.has('compose.yaml');
-    const hasK8s = importedFiles.some((f) => /^(k8s|kubernetes|manifests|deploy\/k8s)\//i.test(f.path));
+    const names = importedFiles.map((f) => f.path);
+    const hasFileNamed = (target: string) => names.some((p) => p === target || p.endsWith(`/${target}`));
+    const hasPkgJson = hasFileNamed('package.json');
+    const hasNpm = hasPkgJson && hasFileNamed('package-lock.json');
+    const hasPnpm = hasPkgJson && hasFileNamed('pnpm-lock.yaml');
+    const hasYarn = hasPkgJson && hasFileNamed('yarn.lock');
+    const hasPythonPip = hasFileNamed('requirements.txt') || hasFileNamed('pyproject.toml');
+    const hasPoetry = hasFileNamed('poetry.lock');
+    const hasUv = hasFileNamed('uv.lock');
+    const hasMaven = hasFileNamed('pom.xml');
+    const hasGradle = hasFileNamed('build.gradle') || hasFileNamed('build.gradle.kts');
+    const hasTs = hasFileNamed('tsconfig.json');
+    const hasDockerfile = names.some((p) => /(^|\/)Dockerfile(\.|$)/i.test(p));
+    const hasCompose = names.some((p) => /(^|\/)(docker-compose|compose)\.ya?ml$/i.test(p));
+    const hasK8s = names.some((p) => /(^|\/)(k8s|kubernetes|manifests|deploy\/k8s)\//i.test(p));
     const hasAnsible =
-      importedFiles.some((f) => /^(ansible\/)?(playbook|deploy)\.ya?ml$/i.test(f.path)) &&
-      importedFiles.some((f) => /^(ansible\/)?roles\/[^/]+\//i.test(f.path));
+      names.some((p) => /(^|\/)(ansible\/)?(playbook|deploy)\.ya?ml$/i.test(p)) &&
+      names.some((p) => /(^|\/)(ansible\/)?roles\/[^/]+\//i.test(p));
+
+    let runtimeLabel = 'Not detected';
+    if (hasNpm) runtimeLabel = hasTs ? 'Node.js / TypeScript (npm)' : 'Node.js (npm)';
+    else if (hasPnpm) runtimeLabel = hasTs ? 'Node.js / TypeScript (pnpm)' : 'Node.js (pnpm)';
+    else if (hasYarn) runtimeLabel = hasTs ? 'Node.js / TypeScript (yarn)' : 'Node.js (yarn)';
+    else if (hasPkgJson) runtimeLabel = 'Node.js (missing lockfile)';
+    else if (hasUv) runtimeLabel = 'Python (uv)';
+    else if (hasPoetry) runtimeLabel = 'Python (poetry)';
+    else if (hasPythonPip) runtimeLabel = 'Python (pip)';
+    else if (hasMaven) runtimeLabel = 'Java (Maven)';
+    else if (hasGradle) runtimeLabel = 'Java (Gradle)';
 
     return {
-      hasRuntime: hasNode || hasPython,
-      runtimeLabel: hasNode ? 'Node.js (npm)' : hasPython ? 'Python (pip)' : paths.has('package.json') ? 'Node.js (missing package-lock.json)' : 'Not detected',
+      hasRuntime: hasNpm || hasPnpm || hasYarn || hasPythonPip || hasPoetry || hasUv || hasMaven || hasGradle,
+      runtimeLabel,
       hasDockerfile,
       hasTarget: hasCompose || hasK8s || hasAnsible,
       targetLabel: hasCompose ? 'Docker Compose' : hasK8s ? 'Kubernetes manifests' : hasAnsible ? 'Ansible playbook/role' : 'Not detected'

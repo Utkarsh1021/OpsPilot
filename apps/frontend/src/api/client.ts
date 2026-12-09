@@ -22,13 +22,28 @@ export class ApiError extends Error {
   status: number;
   code: string;
   details?: unknown;
+  retryAfterMs?: number;
 
-  constructor(message: string, status: number, code = 'API_ERROR', details?: unknown) {
+  constructor(message: string, status: number, code = 'API_ERROR', details?: unknown, retryAfterMs?: number) {
     super(message);
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.max(0, parsedDate - Date.now());
+  }
+  return undefined;
 }
 
 let refreshingPromise: Promise<string | null> | null = null;
@@ -103,11 +118,13 @@ export async function apiRequest<T = any>(
 
   if (!res.ok) {
     const errObj = json?.error || {};
+    const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers.get('Retry-After')) : undefined;
     throw new ApiError(
       errObj.message || `Request failed with HTTP ${res.status}`,
       res.status,
       errObj.code || 'HTTP_ERROR',
-      errObj.details
+      errObj.details,
+      retryAfterMs
     );
   }
 

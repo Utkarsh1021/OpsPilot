@@ -34,12 +34,14 @@ const createProjectSchema = z.object({
     description: z.string().max(1000).optional(),
     baseUrl: z.string().url().optional(),
     composeService: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
-    healthEndpoints: z.array(z.string().startsWith('/')).min(1).optional()
+    healthEndpoints: z.array(z.string().startsWith('/')).min(1).optional(),
+    deploymentTarget: z.enum(['compose', 'kubernetes']).optional()
 });
 
 const updateProjectSchema = z.object({
     name: z.string().trim().min(1).max(150).optional(),
-    description: z.string().max(1000).optional()
+    description: z.string().max(1000).optional(),
+    deploymentTarget: z.enum(['compose', 'kubernetes']).optional()
 });
 
 const updateEnvironmentSchema = z.object({
@@ -66,7 +68,8 @@ const importProjectSchema = z.object({
     description: z.string().max(1000).optional(),
     baseUrl: z.string().url().optional(),
     composeService: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).optional(),
-    healthEndpoints: z.array(z.string().startsWith('/')).min(1).optional()
+    healthEndpoints: z.array(z.string().startsWith('/')).min(1).optional(),
+    deploymentTarget: z.enum(['compose', 'kubernetes']).optional()
 });
 
 async function discoverProject(req, res, next) {
@@ -89,11 +92,22 @@ async function discoverProject(req, res, next) {
     }
 }
 
+function resolveDefaultDeploymentTarget(cfg, explicitTarget) {
+    if (explicitTarget === 'compose' || explicitTarget === 'kubernetes') {
+        return explicitTarget;
+    }
+    const targets = Array.isArray(cfg?.spec?.deployment?.targets) ? cfg.spec.deployment.targets : [];
+    if (targets.includes('compose')) return 'compose';
+    if (targets.includes('kubernetes')) return 'kubernetes';
+    return 'compose';
+}
+
 async function persistProjectRecord({
     cfg,
     relativeConfigPath,
     name,
     description,
+    deploymentTarget,
     userId,
     ipAddress,
     auditAction = 'project.registered',
@@ -101,6 +115,7 @@ async function persistProjectRecord({
 }) {
     const slug = cfg.metadata.slug;
     const projectId = crypto.randomUUID();
+    const resolvedTarget = resolveDefaultDeploymentTarget(cfg, deploymentTarget);
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -109,9 +124,9 @@ async function persistProjectRecord({
             `INSERT INTO projects (
                 id, name, slug, description, config_path, source_path,
                 runtime_language, runtime_version, package_manager, repository,
-                config_json, created_by
+                deployment_target, config_json, created_by
             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
              RETURNING *`,
             [
                 projectId,
@@ -124,6 +139,7 @@ async function persistProjectRecord({
                 cfg.spec.runtime.version,
                 cfg.spec.runtime.packageManager,
                 cfg.spec.build.image.repository,
+                resolvedTarget,
                 JSON.stringify(cfg),
                 userId
             ]
@@ -236,6 +252,7 @@ async function registerProject(req, res, next) {
             relativeConfigPath,
             name: input.name || cfg.metadata.name,
             description: input.description,
+            deploymentTarget: input.deploymentTarget,
             userId: req.user.id,
             ipAddress: req.ip
         });
@@ -365,6 +382,7 @@ async function importProject(req, res, next) {
             relativeConfigPath: targetRelConfigPath,
             name: input.name || cfg.metadata.name,
             description: input.description,
+            deploymentTarget: input.deploymentTarget,
             userId: req.user.id,
             ipAddress: req.ip,
             auditAction: 'project.imported',
@@ -505,7 +523,7 @@ async function getProject(req, res, next) {
 async function updateProject(req, res, next) {
     try {
         const { id } = req.params;
-        const { name, description } = req.validatedBody;
+        const { name, description, deploymentTarget } = req.validatedBody;
 
         const existingRes = await pool.query('SELECT * FROM projects WHERE id = $1', [id]);
         if (existingRes.rows.length === 0) {
@@ -525,10 +543,11 @@ async function updateProject(req, res, next) {
             `UPDATE projects
              SET name = COALESCE($1, name),
                  description = COALESCE($2, description),
+                 deployment_target = COALESCE($3, deployment_target),
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $3
+             WHERE id = $4
              RETURNING *`,
-            [name ?? null, description ?? null, id]
+            [name ?? null, description ?? null, deploymentTarget ?? null, id]
         );
 
         if (result.rows.length === 0) {
@@ -540,10 +559,11 @@ async function updateProject(req, res, next) {
 
         await recordAuditEvent({
             userId: req.user.id,
-            action: 'project.updated',
+            action: deploymentTarget ? 'project.deployment_target.updated' : 'project.updated',
             resourceType: 'project',
             resourceId: id,
-            ipAddress: req.ip
+            ipAddress: req.ip,
+            metadata: deploymentTarget ? { deploymentTarget } : {}
         });
 
         return res.status(200).json({

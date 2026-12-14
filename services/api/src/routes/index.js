@@ -116,12 +116,16 @@ function createRouter() {
     router.get('/api/jenkins/jobs', authenticate, infraCtrl.getJenkins);
     router.get('/api/jenkins/jobs/:name/logs', authenticate, infraCtrl.getJenkinsLogs);
     router.get('/api/jenkins/jobs/:name/stages', authenticate, infraCtrl.getJenkinsStages);
+    router.get('/api/jenkins/jobs/:name/status', authenticate, infraCtrl.getJenkinsBuild);
+    router.get('/api/jenkins/jobs/:name/builds/:buildNumber', authenticate, infraCtrl.getJenkinsBuild);
+    router.get('/api/jenkins/queue/:id', authenticate, infraCtrl.getJenkinsQueue);
 
     // Monitoring, Audit & Settings
     router.get('/api/monitoring/overview', authenticate, monCtrl.overview);
     router.get('/api/monitoring/metrics', authenticate, monCtrl.metrics);
     router.get('/api/monitoring/prometheus/query', authenticate, monCtrl.prometheusQuery);
     router.get('/api/monitoring/health', authenticate, monCtrl.health);
+    router.get('/api/monitoring/nagios', authenticate, monCtrl.nagiosStatus);
     router.get('/api/audit', authenticate, monCtrl.auditLogs);
     router.get('/api/settings/integrations', authenticate, monCtrl.integrationSettings);
 

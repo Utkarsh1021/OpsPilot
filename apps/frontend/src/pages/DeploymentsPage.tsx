@@ -281,7 +281,11 @@ export function DeploymentsPage() {
                     <td className="py-2.5 pr-4 font-mono text-xs">{d.release_id}</td>
                     <td className="py-2.5 pr-4">
                       <div className="font-medium">{d.project_name}</div>
-                      <div className="text-xs text-slate-500">{d.environment_name}</div>
+                      <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                        <span>{d.environment_name}</span>
+                        <span>•</span>
+                        <span>{d.deployment_target || 'compose'}</span>
+                      </div>
                     </td>
                     <td className="py-2.5 pr-4 font-mono text-xs">
                       <div>{d.image_reference}</div>

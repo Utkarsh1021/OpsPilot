@@ -208,6 +208,122 @@
               }
             }
           }
+        },
+        "ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "enum": [
+                "jenkins"
+              ]
+            },
+            "jenkinsfile": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pipelines": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "monitoring": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "nagios": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "hostName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "services": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "postDeployCheck": {
+                  "type": "boolean"
+                },
+                "remediation": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "action": {
+                      "enum": [
+                        "none",
+                        "rollback"
+                      ]
+                    },
+                    "requireApproval": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "checks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "type",
+                      "name"
+                    ],
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "host",
+                          "cpu",
+                          "memory",
+                          "disk",
+                          "docker",
+                          "http",
+                          "https",
+                          "postgresql",
+                          "tcp"
+                        ]
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string"
+                      },
+                      "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "warningThreshold": {
+                        "type": "string"
+                      },
+                      "criticalThreshold": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }

@@ -9,6 +9,7 @@ const { redactSecrets } = require('../../api/src/utils/redact');
 const { getDockerStatus, getContainerStats } = require('../../api/src/adapters/dockerAdapter');
 const { getKubernetesOverview } = require('../../api/src/adapters/kubernetesAdapter');
 const { getHelmStatus } = require('../../api/src/adapters/helmAdapter');
+const { getJenkinsStatus } = require('../../api/src/adapters/jenkinsAdapter');
 const { checkWorkerToolchain } = require('./toolchain');
 const { processJob } = require('./jobHandlers');
 
@@ -227,6 +228,7 @@ async function collectDockerHeartbeat({
     getContainerStatsImpl = getContainerStats,
     getKubernetesOverviewImpl = getKubernetesOverview,
     getHelmStatusImpl = getHelmStatus,
+    getJenkinsStatusImpl = getJenkinsStatus,
     checkToolchainImpl = checkWorkerToolchain
 } = {}) {
     let dockerStatus;
@@ -258,10 +260,11 @@ async function collectDockerHeartbeat({
         }
     }
 
-    const [kubernetesStatus, helmStatus, toolchainStatus] = await Promise.all([
+    const [kubernetesStatus, helmStatus, jenkinsStatus, toolchainStatus] = await Promise.all([
         Promise.resolve()
             .then(() => getKubernetesOverviewImpl())
             .catch((err) => ({
+                configured: false,
                 available: false,
                 namespaces: [],
                 deployments: [],
@@ -277,6 +280,15 @@ async function collectDockerHeartbeat({
                 installed: false,
                 available: false,
                 error: redactSecrets(err.message || 'Helm status check failed')
+            })),
+        Promise.resolve()
+            .then(() => getJenkinsStatusImpl())
+            .catch((err) => ({
+                configured: false,
+                available: false,
+                authenticated: false,
+                jobs: [],
+                error: redactSecrets(err.message || 'Jenkins status check failed')
             })),
         Promise.resolve()
             .then(() => checkToolchainImpl())
@@ -300,6 +312,7 @@ async function collectDockerHeartbeat({
             : redactSecrets(dockerStatus?.error || 'Docker daemon unavailable'),
         kubernetesStatus: redactSecrets(kubernetesStatus || {}),
         helmStatus: redactSecrets(helmStatus || {}),
+        jenkinsStatus: redactSecrets(jenkinsStatus || {}),
         toolchainStatus: redactSecrets(toolchainStatus || {})
     };
 }
@@ -356,6 +369,7 @@ async function publishWorkerHeartbeat(
             getContainerStatsImpl: deps.getContainerStats || getContainerStats,
             getKubernetesOverviewImpl: deps.getKubernetesOverview || getKubernetesOverview,
             getHelmStatusImpl: deps.getHelmStatus || getHelmStatus,
+            getJenkinsStatusImpl: deps.getJenkinsStatus || getJenkinsStatus,
             checkToolchainImpl: deps.checkWorkerToolchain || checkWorkerToolchain
         });
 
@@ -364,10 +378,10 @@ async function publishWorkerHeartbeat(
                 worker_id, hostname, status, last_heartbeat_at,
                 docker_available, docker_server_version, docker_os, docker_arch,
                 running_containers, containers, container_stats, docker_error,
-                kubernetes_status, helm_status, toolchain_status,
+                kubernetes_status, helm_status, jenkins_status, toolchain_status,
                 started_at, updated_at
              )
-             VALUES ($1, $2, 'online', CURRENT_TIMESTAMP, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14, CURRENT_TIMESTAMP)
+             VALUES ($1, $2, 'online', CURRENT_TIMESTAMP, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, $15, CURRENT_TIMESTAMP)
              ON CONFLICT (worker_id) DO UPDATE SET
                 hostname = EXCLUDED.hostname,
                 status = 'online',
@@ -382,6 +396,7 @@ async function publishWorkerHeartbeat(
                 docker_error = EXCLUDED.docker_error,
                 kubernetes_status = EXCLUDED.kubernetes_status,
                 helm_status = EXCLUDED.helm_status,
+                jenkins_status = EXCLUDED.jenkins_status,
                 toolchain_status = EXCLUDED.toolchain_status,
                 updated_at = CURRENT_TIMESTAMP`,
             [
@@ -397,6 +412,7 @@ async function publishWorkerHeartbeat(
                 snapshot.error,
                 JSON.stringify(snapshot.kubernetesStatus),
                 JSON.stringify(snapshot.helmStatus),
+                JSON.stringify(snapshot.jenkinsStatus),
                 JSON.stringify(snapshot.toolchainStatus),
                 startedAt
             ]

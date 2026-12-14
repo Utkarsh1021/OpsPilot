@@ -20,6 +20,7 @@ export interface Project {
   runtime_version: string;
   package_manager: string;
   repository: string;
+  deployment_target?: 'compose' | 'kubernetes';
   config_json: Record<string, any>;
   created_at: string;
   updated_at: string;
@@ -47,6 +48,7 @@ export interface BuildRecord {
   job_id: string | null;
   tag: string;
   image_reference: string;
+  deployment_target?: 'compose' | 'kubernetes';
   image_id: string | null;
   repo_digests: string[];
   runtime: string;
@@ -68,6 +70,7 @@ export interface DeploymentRecord {
   job_id: string | null;
   tag: string;
   image_reference: string;
+  deployment_target?: 'compose' | 'kubernetes';
   image_id: string | null;
   previous_image_reference: string | null;
   previous_image_id: string | null;

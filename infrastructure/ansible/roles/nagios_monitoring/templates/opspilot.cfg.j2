@@ -59,3 +59,47 @@ define service {
     retry_interval          1
     notifications_enabled   0
 }
+
+# Host CPU Load Thresholds
+define service {
+    use                     local-service
+    host_name               {{ nagios_host_name }}
+    service_description     OpsPilot - CPU Load
+    check_command           check_load!5.0,4.0,3.0!10.0,6.0,4.0
+    check_interval          1
+    retry_interval          1
+    notifications_enabled   0
+}
+
+# Host Disk Thresholds
+define service {
+    use                     local-service
+    host_name               {{ nagios_host_name }}
+    service_description     OpsPilot - Root Disk
+    check_command           check_local_disk!20%!10%!/
+    check_interval          2
+    retry_interval          1
+    notifications_enabled   0
+}
+
+# Host Swap / Memory Thresholds
+define service {
+    use                     local-service
+    host_name               {{ nagios_host_name }}
+    service_description     OpsPilot - Swap Memory
+    check_command           check_local_swap!20!10
+    check_interval          2
+    retry_interval          1
+    notifications_enabled   0
+}
+
+# Docker Engine / Platform API TCP Availability
+define service {
+    use                     local-service
+    host_name               {{ nagios_host_name }}
+    service_description     OpsPilot - Platform API
+    check_command           check_http_port!{{ nagios_api_port | default(4000) }}!/api/health
+    check_interval          1
+    retry_interval          1
+    notifications_enabled   0
+}

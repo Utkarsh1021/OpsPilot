@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opspilot-worker
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/name: opspilot-worker
+    app.kubernetes.io/part-of: opspilot-platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: opspilot-worker-readonly
+  labels:
+    app.kubernetes.io/part-of: opspilot-platform
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: opspilot-worker-readonly
+  labels:
+    app.kubernetes.io/part-of: opspilot-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: opspilot-worker-readonly
+subjects:
+  - kind: ServiceAccount
+    name: opspilot-worker
+    namespace: opspilot
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opspilot-worker-deployer
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot-platform
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opspilot-worker-deployer
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opspilot-worker-deployer
+subjects:
+  - kind: ServiceAccount
+    name: opspilot-worker
+    namespace: opspilot

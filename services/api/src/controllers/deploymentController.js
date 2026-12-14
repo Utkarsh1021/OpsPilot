@@ -15,6 +15,7 @@ const triggerDeploySchema = z.object({
         .regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/, 'Invalid release tag')
         .refine(val => val.toLowerCase() !== 'latest', 'Explicit release tag is required; latest is disallowed'),
     environment: z.enum(['development', 'staging', 'production']).default('development'),
+    deploymentTarget: z.enum(['compose', 'kubernetes']).optional(),
     reason: z.string().max(500).optional()
 });
 
@@ -30,7 +31,7 @@ const triggerRollbackSchema = z.object({
 async function triggerDeploy(req, res, next) {
     try {
         const { id } = req.params;
-        const { tag, environment, reason } = req.validatedBody;
+        const { tag, environment, deploymentTarget: requestedTarget, reason } = req.validatedBody;
 
         const projRes = await pool.query('SELECT * FROM projects WHERE id = $1', [id]);
         if (projRes.rows.length === 0) {
@@ -85,6 +86,7 @@ async function triggerDeploy(req, res, next) {
         const deploymentId = crypto.randomUUID();
         const releaseId = createReleaseId('rel');
         const imageReference = `${project.repository}:${tag}`;
+        const deploymentTarget = requestedTarget || project.deployment_target || 'compose';
 
         const client = await pool.connect();
         try {
@@ -101,6 +103,8 @@ async function triggerDeploy(req, res, next) {
                     JSON.stringify({
                         deploymentId,
                         releaseId,
+                        projectSlug: project.slug,
+                        deploymentTarget,
                         configPath: project.config_path,
                         configJson: project.config_json || null,
                         tag,
@@ -119,9 +123,9 @@ async function triggerDeploy(req, res, next) {
             const deployInsert = await client.query(
                 `INSERT INTO deployments (
                     id, release_id, project_id, environment_id, job_id,
-                    tag, image_reference, status, stage, deployed_by
+                    tag, image_reference, deployment_target, status, stage, deployed_by
                  )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10)
                  RETURNING *`,
                 [
                     deploymentId,
@@ -131,6 +135,7 @@ async function triggerDeploy(req, res, next) {
                     jobId,
                     tag,
                     imageReference,
+                    deploymentTarget,
                     initialStatus,
                     req.user.id
                 ]
@@ -397,6 +402,8 @@ async function triggerRollback(req, res, next) {
                         rollbackRecordId,
                         rollbackId,
                         deploymentId: deployment.id,
+                        projectSlug: deployment.slug,
+                        deploymentTarget: deployment.deployment_target || 'compose',
                         configPath: deployment.config_path,
                         configJson: deployment.config_json || null,
                         previousImage: rollbackImage,

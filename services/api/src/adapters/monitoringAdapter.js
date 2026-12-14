@@ -2,7 +2,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { getConfig } = require('../config/env');
 const { getWorkerDockerStatus } = require('../services/workerStatus');
+const { evaluatePlatformIntegrations } = require('../services/integrationStatus');
 const { getJenkinsStatus } = require('./jenkinsAdapter');
+const { checkNagios } = require('./nagiosAdapter');
 
 function getHostMetrics() {
     const cpus = os.cpus() || [];
@@ -174,81 +176,16 @@ async function checkGrafana({ fetchImpl = globalThis.fetch } = {}) {
     }
 }
 
-async function checkNagios({ fetchImpl = globalThis.fetch } = {}) {
-    const { integrations } = getConfig();
-    const baseUrl = integrations.nagiosUrl;
-    const trimmedBase = baseUrl.replace(/\/+$/, '');
-    const headers = {};
+module.exports = {
+    getHostMetrics,
+    checkPrometheus,
+    queryPrometheus,
+    checkGrafana,
+    checkNagios,
+    getMonitoringOverview
+};
 
-    if (integrations.nagiosUser && integrations.nagiosPassword) {
-        const encoded = Buffer.from(`${integrations.nagiosUser}:${integrations.nagiosPassword}`).toString('base64');
-        headers.Authorization = `Basic ${encoded}`;
-    }
-
-    try {
-        const res = await fetchImpl(baseUrl, {
-            headers,
-            signal: AbortSignal.timeout(4000)
-        });
-
-        // Nagios returns 401 when auth isn't supplied yet, which confirms the service is up & reachable
-        if (res.status === 401) {
-            return {
-                available: true,
-                authenticated: false,
-                url: baseUrl,
-                statusCode: 401,
-                message: 'Nagios Web UI reachable (authentication required for status JSON).'
-            };
-        }
-
-        let summary = null;
-        if (res.ok && headers.Authorization) {
-            try {
-                const svcRes = await fetchImpl(`${trimmedBase}/cgi-bin/statusjson.cgi?query=servicelist`, {
-                    headers,
-                    signal: AbortSignal.timeout(4000)
-                });
-                if (svcRes.ok) {
-                    const svcJson = await svcRes.json();
-                    const servicelist = svcJson?.data?.servicelist || {};
-                    let total = 0;
-                    let okCount = 0;
-                    let warningCount = 0;
-                    let criticalCount = 0;
-                    for (const hostServices of Object.values(servicelist)) {
-                        for (const statusCode of Object.values(hostServices || {})) {
-                            total += 1;
-                            if (statusCode === 2) okCount += 1;
-                            else if (statusCode === 4) warningCount += 1;
-                            else if (statusCode === 16) criticalCount += 1;
-                        }
-                    }
-                    summary = { totalServices: total, ok: okCount, warning: warningCount, critical: criticalCount };
-                }
-            } catch {
-                summary = null;
-            }
-        }
-
-        return {
-            available: res.ok,
-            authenticated: res.ok,
-            url: baseUrl,
-            statusCode: res.status,
-            summary
-        };
-    } catch (error) {
-        return {
-            available: false,
-            authenticated: false,
-            url: baseUrl,
-            error: error.message
-        };
-    }
-}
-
-async function getMonitoringOverview({ fetchImpl = globalThis.fetch, pool } = {}) {
+async function getMonitoringOverview({ fetchImpl = globalThis.fetch, pool, projects = [], selectedProjectId = null } = {}) {
     const host = getHostMetrics();
     const [workerStatus, prometheus, grafana, nagios, jenkins] = await Promise.all([
         getWorkerDockerStatus({ pool }),
@@ -259,10 +196,22 @@ async function getMonitoringOverview({ fetchImpl = globalThis.fetch, pool } = {}
     ]);
     const { worker, docker, containers: containerStats, kubernetes, helm } = workerStatus;
 
+    const evaluation = evaluatePlatformIntegrations({
+        projects,
+        selectedProjectId,
+        workerStatus,
+        jenkins,
+        prometheus,
+        grafana,
+        nagios
+    });
+
     return {
         timestamp: new Date().toISOString(),
         host,
         containers: containerStats,
+        integrationScope: evaluation.scope,
+        integrationStatuses: evaluation.items,
         integrations: {
             worker,
             docker: { available: docker.available, runningContainers: docker.runningContainers, serverVersion: docker.serverVersion || null, error: docker.error || null },
@@ -270,6 +219,7 @@ async function getMonitoringOverview({ fetchImpl = globalThis.fetch, pool } = {}
             grafana,
             nagios,
             kubernetes: {
+                configured: kubernetes.configured !== false,
                 available: kubernetes.available,
                 namespaces: kubernetes.namespaces.length,
                 deployments: kubernetes.deployments.length,
@@ -277,6 +227,7 @@ async function getMonitoringOverview({ fetchImpl = globalThis.fetch, pool } = {}
                 error: kubernetes.error || null
             },
             jenkins: {
+                configured: Boolean(jenkins.configured),
                 available: jenkins.available,
                 authenticated: jenkins.authenticated,
                 url: jenkins.url,

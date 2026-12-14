@@ -256,6 +256,19 @@ export function ProjectsPage() {
     }
   };
 
+  const handleTargetSwitch = async (projectId: string, deploymentTarget: 'compose' | 'kubernetes') => {
+    try {
+      await apiRequest(`/api/projects/${projectId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ deploymentTarget })
+      });
+      notify('success', `Deployment target switched to ${deploymentTarget === 'kubernetes' ? 'Kubernetes' : 'Docker Compose'}. Existing deployments are preserved.`);
+      await Promise.all([openProject(projectId), loadProjects()]);
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  };
+
   const handleEnvSave = async (env: EnvironmentConfig, nextBaseUrl: string, nextComposeName: string, nextApproval: boolean) => {
     if (!selected) return;
     try {
@@ -619,10 +632,11 @@ export function ProjectsPage() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <FolderGit2 className="h-4 w-4 text-indigo-500" />
                       <h3 className="font-semibold text-slate-900 dark:text-white">{p.name}</h3>
                       <StatusBadge status={p.runtime_language} />
+                      <StatusBadge status={p.deployment_target || 'compose'} />
                     </div>
                     <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
                       {p.slug} • {p.repository}
@@ -671,6 +685,45 @@ export function ProjectsPage() {
           subtitle={`Config: ${selected.project.config_path} • Source: ${selected.project.source_path}`}
         >
           <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+              <div>
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Active Deployment Target
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Switch between Docker Compose and Kubernetes for future deployments (previous deployments remain intact).
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusBadge status={selected.project.deployment_target || 'compose'} />
+                {canWrite && (
+                  <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                    <button
+                      type="button"
+                      onClick={() => handleTargetSwitch(selected.project.id, 'compose')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                        (selected.project.deployment_target || 'compose') === 'compose'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Docker Compose
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleTargetSwitch(selected.project.id, 'kubernetes')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                        selected.project.deployment_target === 'kubernetes'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Kubernetes
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
               {selected.environments.map((env) => (
                 <EnvironmentEditorCard

@@ -12,10 +12,26 @@ const {
     getMonitoringOverview
 } = require('../adapters/monitoringAdapter');
 const { getWorkerDockerStatus } = require('../services/workerStatus');
+const { evaluatePlatformIntegrations } = require('../services/integrationStatus');
 const { getJenkinsStatus } = require('../adapters/jenkinsAdapter');
+const { evaluateProjectNagiosHealth, generateNagiosServiceDefinitions } = require('../adapters/nagiosAdapter');
+
+async function loadProjectsForIntegrationScope(user) {
+    const query = isGlobalOperator(user)
+        ? 'SELECT id, name, slug, source_path, deployment_target, config_json FROM projects ORDER BY created_at DESC'
+        : 'SELECT id, name, slug, source_path, deployment_target, config_json FROM projects WHERE created_by = $1 ORDER BY created_at DESC';
+    const params = isGlobalOperator(user) ? [] : [user.id];
+    const res = await pool.query(query, params);
+    return res.rows;
+}
 
 async function overview(req, res, next) {
     try {
+        const selectedProjectId = typeof req.query.projectId === 'string' && req.query.projectId.trim()
+            ? req.query.projectId.trim()
+            : null;
+        const projects = await loadProjectsForIntegrationScope(req.user);
+
         const [
             projCount,
             buildStats,
@@ -46,7 +62,7 @@ async function overview(req, res, next) {
                  ORDER BY j.created_at DESC
                  LIMIT 10`
             ),
-            getMonitoringOverview()
+            getMonitoringOverview({ projects, selectedProjectId })
         ]);
 
         return res.status(200).json({
@@ -57,6 +73,12 @@ async function overview(req, res, next) {
                 deployments: deployStats.rows[0],
                 recentActivity: recentJobs.rows
             },
+            projects: projects.map((p) => ({
+                id: p.id,
+                name: p.name,
+                slug: p.slug,
+                deployment_target: p.deployment_target || 'compose'
+            })),
             monitoring
         });
     } catch (error) {
@@ -194,34 +216,68 @@ async function auditLogs(req, res, next) {
 async function integrationSettings(req, res, next) {
     try {
         const { integrations } = getConfig();
-        const [workerStatus, jenkins, prometheus, grafana, nagios] = await Promise.all([
+        const selectedProjectId = typeof req.query.projectId === 'string' && req.query.projectId.trim()
+            ? req.query.projectId.trim()
+            : null;
+        const [projects, workerStatus, jenkins, prometheus, grafana, nagios] = await Promise.all([
+            loadProjectsForIntegrationScope(req.user),
             getWorkerDockerStatus(),
             getJenkinsStatus(),
             checkPrometheus(),
             checkGrafana(),
             checkNagios()
         ]);
-        const { worker, docker, kubernetes, helm, toolchain } = workerStatus;
+        const evaluation = evaluatePlatformIntegrations({
+            projects,
+            selectedProjectId,
+            workerStatus,
+            jenkins,
+            prometheus,
+            grafana,
+            nagios,
+            integrationsConfig: integrations
+        });
 
         return res.status(200).json({
             success: true,
-            integrations: [
-                {
-                    name: 'Background Worker',
-                    status: worker.available ? 'online' : 'offline',
-                    details: worker.available
-                        ? `${worker.workerId} (last heartbeat ${worker.lastHeartbeatAt})`
-                        : worker.error
-                },
-                { name: 'Docker Engine', status: docker.available ? 'connected' : 'unavailable', details: docker.serverVersion || docker.error },
-                { name: 'Jenkins CI/CD', url: integrations.jenkinsUrl, status: jenkins.available ? (jenkins.authenticated ? 'connected' : 'auth_required') : 'unavailable', details: jenkins.error || `${jenkins.jobs.length} jobs` },
-                { name: 'Kubernetes', status: kubernetes.available ? 'connected' : 'unavailable', details: kubernetes.error || `${kubernetes.namespaces.length} namespaces, ${kubernetes.pods.length} pods` },
-                { name: 'Prometheus', url: integrations.prometheusUrl, status: prometheus.available ? 'connected' : 'unavailable', details: prometheus.error || `${prometheus.healthyTargets}/${prometheus.activeTargetCount} targets up` },
-                { name: 'Grafana', url: integrations.grafanaUrl, status: grafana.available ? 'connected' : 'unavailable', details: grafana.error || grafana.version || 'healthy' },
-                { name: 'Nagios Core', url: integrations.nagiosUrl, status: nagios.available ? (nagios.authenticated ? 'connected' : 'auth_required') : 'unavailable', details: nagios.message || nagios.error || 'ok' },
-                { name: 'Helm', status: helm.available ? 'connected' : (helm.installed ? 'unavailable' : 'not_installed'), details: helm.error || helm.version }
-            ],
-            toolchain
+            scope: evaluation.scope,
+            integrations: evaluation.items.map((item) => ({
+                ...item,
+                details: item.detail
+            })),
+            toolchain: workerStatus.toolchain
+        });
+    } catch (error) {
+        return next(error);
+    }
+}
+
+async function nagiosStatus(req, res, next) {
+    try {
+        const projectId = typeof req.query.projectId === 'string' && req.query.projectId.trim()
+            ? req.query.projectId.trim()
+            : null;
+        const nagios = await checkNagios();
+        let projectHealth = null;
+        let projectDefinitions = null;
+
+        if (projectId) {
+            const projects = await loadProjectsForIntegrationScope(req.user);
+            const project = projects.find((p) => p.id === projectId);
+            if (!project) {
+                return res.status(404).json({
+                    success: false,
+                    error: { code: 'NOT_FOUND', message: 'Project not found.' }
+                });
+            }
+            projectHealth = await evaluateProjectNagiosHealth({ project });
+            projectDefinitions = generateNagiosServiceDefinitions({ project });
+        }
+
+        return res.status(200).json({
+            success: true,
+            nagios,
+            ...(projectHealth ? { projectHealth, projectDefinitions } : {})
         });
     } catch (error) {
         return next(error);
@@ -234,5 +290,6 @@ module.exports = {
     prometheusQuery,
     health,
     auditLogs,
-    integrationSettings
+    integrationSettings,
+    nagiosStatus
 };

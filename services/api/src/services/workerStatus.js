@@ -4,6 +4,7 @@ const { redactSecrets } = require('../utils/redact');
 
 function emptyKubernetesStatus(error) {
     return {
+        configured: false,
         available: false,
         namespaces: [],
         deployments: [],
@@ -11,6 +12,17 @@ function emptyKubernetesStatus(error) {
         services: [],
         configMaps: [],
         secrets: [],
+        error
+    };
+}
+
+function emptyJenkinsStatus(error) {
+    return {
+        configured: false,
+        available: false,
+        authenticated: false,
+        url: null,
+        jobs: [],
         error
     };
 }
@@ -40,7 +52,7 @@ async function getWorkerDockerStatus({
             `SELECT worker_id, hostname, status, last_heartbeat_at,
                     docker_available, docker_server_version, docker_os, docker_arch,
                     running_containers, containers, container_stats, docker_error,
-                    kubernetes_status, helm_status, toolchain_status,
+                    kubernetes_status, helm_status, jenkins_status, toolchain_status,
                     started_at, updated_at
              FROM worker_heartbeats
              ORDER BY last_heartbeat_at DESC
@@ -75,6 +87,7 @@ async function getWorkerDockerStatus({
             },
             kubernetes: emptyKubernetesStatus(errMsg),
             helm: emptyHelmStatus(errMsg),
+            jenkins: emptyJenkinsStatus(errMsg),
             toolchain: {}
         };
     }
@@ -107,6 +120,7 @@ async function getWorkerDockerStatus({
             },
             kubernetes: emptyKubernetesStatus(msg),
             helm: emptyHelmStatus(msg),
+            jenkins: emptyJenkinsStatus(msg),
             toolchain: {}
         };
     }
@@ -146,6 +160,7 @@ async function getWorkerDockerStatus({
             },
             kubernetes: emptyKubernetesStatus(`${reason} Kubernetes status unavailable.`),
             helm: emptyHelmStatus(`${reason} Helm status unavailable.`),
+            jenkins: emptyJenkinsStatus(`${reason} Jenkins status unavailable.`),
             toolchain: {}
         };
     }
@@ -157,6 +172,7 @@ async function getWorkerDockerStatus({
 
     const rawK8s = row.kubernetes_status && typeof row.kubernetes_status === 'object' ? row.kubernetes_status : {};
     const kubernetes = {
+        configured: rawK8s.configured !== false,
         available: Boolean(rawK8s.available),
         namespaces: Array.isArray(rawK8s.namespaces) ? rawK8s.namespaces : [],
         deployments: Array.isArray(rawK8s.deployments) ? rawK8s.deployments : [],
@@ -174,6 +190,16 @@ async function getWorkerDockerStatus({
         version: rawHelm.version || null,
         releases: Array.isArray(rawHelm.releases) ? rawHelm.releases : [],
         error: rawHelm.error ? redactSecrets(rawHelm.error) : null
+    };
+
+    const rawJenkins = row.jenkins_status && typeof row.jenkins_status === 'object' ? row.jenkins_status : {};
+    const jenkins = {
+        configured: Boolean(rawJenkins.configured),
+        available: Boolean(rawJenkins.available),
+        authenticated: Boolean(rawJenkins.authenticated),
+        url: rawJenkins.url || null,
+        jobs: Array.isArray(rawJenkins.jobs) ? rawJenkins.jobs : [],
+        error: rawJenkins.error ? redactSecrets(rawJenkins.error) : null
     };
 
     const toolchain = row.toolchain_status && typeof row.toolchain_status === 'object' ? row.toolchain_status : {};
@@ -220,6 +246,7 @@ async function getWorkerDockerStatus({
             },
         kubernetes,
         helm,
+        jenkins,
         toolchain
     };
 }

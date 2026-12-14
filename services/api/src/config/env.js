@@ -40,6 +40,8 @@ function getConfig() {
             jenkinsUrl: process.env.JENKINS_URL || 'http://127.0.0.1:8080',
             jenkinsUser: process.env.JENKINS_USER || '',
             jenkinsToken: process.env.JENKINS_API_TOKEN || '',
+            kubeconfig: process.env.KUBECONFIG || '',
+            kubernetesNamespace: process.env.KUBERNETES_NAMESPACE || 'opspilot',
             prometheusUrl: process.env.PROMETHEUS_URL || 'http://127.0.0.1:9090',
             grafanaUrl: process.env.GRAFANA_URL || 'http://127.0.0.1:3000',
             nagiosUrl: process.env.NAGIOS_URL || 'http://127.0.0.1:8082/nagios4/',

@@ -9,7 +9,13 @@ const { getWorkerDockerStatus } = require('../services/workerStatus');
 const { listTerraformWorkspaces } = require('../adapters/terraformAdapter');
 const { listAnsibleAssets } = require('../adapters/ansibleAdapter');
 const { listPuppetManifests } = require('../adapters/puppetAdapter');
-const { getJenkinsStatus, getJenkinsJobLogs, getJenkinsPipelineStages } = require('../adapters/jenkinsAdapter');
+const {
+    getJenkinsStatus,
+    getJenkinsJobLogs,
+    getJenkinsPipelineStages,
+    getJenkinsBuildStatus,
+    getJenkinsQueueItem
+} = require('../adapters/jenkinsAdapter');
 
 const provisionSchema = z.object({
     provider: z.enum(['terraform', 'ansible', 'kubernetes', 'puppet', 'helm', 'jenkins']),
@@ -329,6 +335,39 @@ async function getJenkinsStages(req, res, next) {
     }
 }
 
+async function getJenkinsBuild(req, res, next) {
+    try {
+        const { name } = req.params;
+        const buildNumber = req.params.buildNumber || req.query.build || 'lastBuild';
+        const data = await getJenkinsBuildStatus(name, buildNumber);
+        return res.status(200).json({
+            success: true,
+            build: data
+        });
+    } catch (error) {
+        return res.status(400).json({
+            success: false,
+            error: { code: 'JENKINS_ERROR', message: error.message }
+        });
+    }
+}
+
+async function getJenkinsQueue(req, res, next) {
+    try {
+        const { id } = req.params;
+        const item = await getJenkinsQueueItem(id);
+        return res.status(200).json({
+            success: true,
+            queueItem: item
+        });
+    } catch (error) {
+        return res.status(400).json({
+            success: false,
+            error: { code: 'JENKINS_ERROR', message: error.message }
+        });
+    }
+}
+
 module.exports = {
     provisionSchema,
     ALLOWLISTED_ACTIONS,
@@ -338,5 +377,7 @@ module.exports = {
     getKubernetes,
     getJenkins,
     getJenkinsLogs,
-    getJenkinsStages
+    getJenkinsStages,
+    getJenkinsBuild,
+    getJenkinsQueue
 };

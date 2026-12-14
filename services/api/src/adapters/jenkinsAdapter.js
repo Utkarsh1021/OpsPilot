@@ -19,7 +19,20 @@ async function fetchWithTimeout(url, options = {}, fetchImpl = globalThis.fetch,
 
 async function getJenkinsStatus({ fetchImpl = globalThis.fetch } = {}) {
     const { integrations } = getConfig();
-    const baseUrl = integrations.jenkinsUrl.replace(/\/+$/, '');
+    const baseUrl = (integrations.jenkinsUrl || '').replace(/\/+$/, '');
+    const hasCredentials = Boolean(integrations.jenkinsUser && integrations.jenkinsToken);
+
+    if (!baseUrl) {
+        return {
+            configured: false,
+            available: false,
+            authenticated: false,
+            url: '',
+            error: 'JENKINS_URL is not configured.',
+            jobs: []
+        };
+    }
+
     const headers = buildAuthHeaders(integrations.jenkinsUser, integrations.jenkinsToken);
 
     try {
@@ -31,17 +44,21 @@ async function getJenkinsStatus({ fetchImpl = globalThis.fetch } = {}) {
 
         if (response.status === 401 || response.status === 403) {
             return {
+                configured: hasCredentials,
                 available: true,
                 authenticated: false,
                 url: baseUrl,
                 statusCode: response.status,
-                error: 'Jenkins reachable but authentication credentials (JENKINS_USER / JENKINS_API_TOKEN) are required.',
+                error: hasCredentials
+                    ? `Jenkins rejected credentials (HTTP ${response.status}).`
+                    : 'Jenkins reachable but authentication credentials (JENKINS_USER / JENKINS_API_TOKEN) are required.',
                 jobs: []
             };
         }
 
         if (!response.ok) {
             return {
+                configured: hasCredentials,
                 available: false,
                 authenticated: false,
                 url: baseUrl,
@@ -53,6 +70,7 @@ async function getJenkinsStatus({ fetchImpl = globalThis.fetch } = {}) {
 
         const data = await response.json();
         return {
+            configured: true,
             available: true,
             authenticated: true,
             url: baseUrl,
@@ -62,6 +80,7 @@ async function getJenkinsStatus({ fetchImpl = globalThis.fetch } = {}) {
         };
     } catch (error) {
         return {
+            configured: hasCredentials,
             available: false,
             authenticated: false,
             url: baseUrl,
@@ -101,7 +120,89 @@ async function getJenkinsJobLogs(jobName, buildNumber = 'lastBuild', { fetchImpl
     };
 }
 
-async function triggerJenkinsJob(jobName, parameters = {}, { fetchImpl = globalThis.fetch } = {}) {
+async function getJenkinsQueueItem(queueUrlOrId, { fetchImpl = globalThis.fetch } = {}) {
+    let queueId = String(queueUrlOrId || '').trim();
+    const match = /\/queue\/item\/(\d+)\/?/.exec(queueId);
+    if (match) {
+        queueId = match[1];
+    }
+    if (!/^\d+$/.test(queueId)) {
+        throw new Error('Invalid Jenkins queue item ID.');
+    }
+
+    const { integrations } = getConfig();
+    const baseUrl = integrations.jenkinsUrl.replace(/\/+$/, '');
+    const headers = buildAuthHeaders(integrations.jenkinsUser, integrations.jenkinsToken);
+
+    const response = await fetchWithTimeout(
+        `${baseUrl}/queue/item/${queueId}/api/json`,
+        { headers },
+        fetchImpl
+    );
+
+    if (!response.ok) {
+        throw new Error(`Unable to retrieve Jenkins queue item (HTTP ${response.status}).`);
+    }
+
+    const data = await response.json();
+    return {
+        id: Number(queueId),
+        blocked: Boolean(data.blocked),
+        buildable: Boolean(data.buildable),
+        stuck: Boolean(data.stuck),
+        cancelled: Boolean(data.cancelled),
+        why: data.why || null,
+        executable: data.executable
+            ? {
+                number: data.executable.number,
+                url: data.executable.url || null
+            }
+            : null
+    };
+}
+
+async function getJenkinsBuildStatus(jobName, buildNumber = 'lastBuild', { fetchImpl = globalThis.fetch } = {}) {
+    if (!JOB_NAME_PATTERN.test(jobName)) {
+        throw new Error('Invalid Jenkins job name.');
+    }
+    if (buildNumber !== 'lastBuild' && !/^[1-9]\d*$/.test(String(buildNumber))) {
+        throw new Error('Invalid Jenkins build number.');
+    }
+
+    const { integrations } = getConfig();
+    const baseUrl = integrations.jenkinsUrl.replace(/\/+$/, '');
+    const headers = buildAuthHeaders(integrations.jenkinsUser, integrations.jenkinsToken);
+
+    const response = await fetchWithTimeout(
+        `${baseUrl}/job/${encodeURIComponent(jobName)}/${buildNumber}/api/json?tree=number,result,building,duration,estimatedDuration,timestamp,url,fullDisplayName`,
+        { headers },
+        fetchImpl
+    );
+
+    if (!response.ok) {
+        throw new Error(`Unable to retrieve Jenkins build status (HTTP ${response.status}).`);
+    }
+
+    const data = await response.json();
+    return {
+        available: true,
+        jobName,
+        buildNumber: data.number ?? buildNumber,
+        building: Boolean(data.building),
+        result: data.result || (data.building ? 'IN_PROGRESS' : null),
+        duration: data.duration ?? null,
+        estimatedDuration: data.estimatedDuration ?? null,
+        timestamp: data.timestamp ?? null,
+        url: data.url || null,
+        fullDisplayName: data.fullDisplayName || null
+    };
+}
+
+async function triggerJenkinsJob(
+    jobName,
+    parameters = {},
+    { fetchImpl = globalThis.fetch, trackBuild = false, pollAttempts = 5, pollIntervalMs = 1500 } = {}
+) {
     if (!JOB_NAME_PATTERN.test(jobName)) {
         throw new Error('Invalid Jenkins job name.');
     }
@@ -149,10 +250,40 @@ async function triggerJenkinsJob(jobName, parameters = {}, { fetchImpl = globalT
         throw new Error(`Jenkins trigger failed with HTTP ${response.status}.`);
     }
 
+    const queueLocation = response.headers?.get?.('location') || null;
+    const queueMatch = queueLocation ? /\/queue\/item\/(\d+)\/?/.exec(queueLocation) : null;
+    const queueId = queueMatch ? Number(queueMatch[1]) : null;
+    let buildNumber = null;
+    let buildUrl = null;
+
+    if (trackBuild && queueId) {
+        for (let attempt = 0; attempt < pollAttempts; attempt += 1) {
+            try {
+                const qItem = await getJenkinsQueueItem(queueId, { fetchImpl });
+                if (qItem.executable?.number) {
+                    buildNumber = qItem.executable.number;
+                    buildUrl = qItem.executable.url || null;
+                    break;
+                }
+                if (qItem.cancelled) {
+                    break;
+                }
+            } catch {
+                // Ignore transient queue lookup errors
+            }
+            if (attempt < pollAttempts - 1 && pollIntervalMs > 0) {
+                await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+            }
+        }
+    }
+
     return {
         triggered: true,
         jobName,
-        queueLocation: response.headers?.get?.('location') || null
+        queueLocation,
+        queueId,
+        buildNumber,
+        buildUrl
     };
 }
 
@@ -214,5 +345,7 @@ module.exports = {
     getJenkinsStatus,
     getJenkinsJobLogs,
     getJenkinsPipelineStages,
+    getJenkinsQueueItem,
+    getJenkinsBuildStatus,
     triggerJenkinsJob
 };

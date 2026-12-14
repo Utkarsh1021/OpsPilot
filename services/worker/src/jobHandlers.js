@@ -7,7 +7,7 @@ try {
 } catch {
     YAML = require('../../api/node_modules/yaml');
 }
-const { REPO_ROOT } = require('../../api/src/config/env');
+const { getConfig, REPO_ROOT } = require('../../api/src/config/env');
 const { resolveInsideRepo } = require('../../api/src/utils/paths');
 const { redactSecrets } = require('../../api/src/utils/redact');
 const { recordAuditEvent } = require('../../api/src/utils/audit');
@@ -31,7 +31,9 @@ const {
     getKubernetesOverview,
     getRolloutStatus,
     rollbackDeployment,
-    applyKubernetesWorkload
+    applyKubernetesWorkload,
+    deployToKubernetes,
+    rollbackKubernetesDeployment
 } = require('../../api/src/adapters/kubernetesAdapter');
 const {
     getHelmStatus,
@@ -41,6 +43,9 @@ const {
 const {
     triggerJenkinsJob
 } = require('../../api/src/adapters/jenkinsAdapter');
+const {
+    evaluateProjectNagiosHealth
+} = require('../../api/src/adapters/nagiosAdapter');
 
 async function appendJobLog(pool, jobId, level, source, message) {
     await pool.query(
@@ -147,7 +152,11 @@ async function handleDeployJob(pool, job, deps = {}) {
     const {
         deploymentId,
         configPath,
+        configJson,
+        projectSlug,
+        deploymentTarget = 'compose',
         tag,
+        imageReference,
         environment,
         composeProjectName,
         baseUrl,
@@ -158,18 +167,55 @@ async function handleDeployJob(pool, job, deps = {}) {
         "UPDATE deployments SET status = 'running', stage = 'deploying', started_at = CURRENT_TIMESTAMP WHERE id = $1",
         [deploymentId]
     );
-    await appendJobLog(pool, job.id, 'info', 'worker', `Starting transactional deployment (${environment}) for tag ${tag}`);
+    await appendJobLog(
+        pool,
+        job.id,
+        'info',
+        'worker',
+        `Starting ${deploymentTarget === 'kubernetes' ? 'Kubernetes' : 'transactional Docker Compose'} deployment (${environment}) for tag ${tag}`
+    );
 
-    const txResult = await deployTxFn({
-        configPath,
-        tag,
-        environment,
-        projectName: composeProjectName,
-        baseUrl: baseUrl || undefined,
-        ...(healthCheck?.attempts ? { healthAttempts: healthCheck.attempts } : {}),
-        ...(healthCheck?.intervalMs ? { healthIntervalMs: healthCheck.intervalMs } : {}),
-        ...(healthCheck?.timeoutMs ? { healthTimeoutMs: healthCheck.timeoutMs } : {})
-    });
+    let txResult;
+    if (deploymentTarget === 'kubernetes') {
+        const k8sFn = deps.deployToKubernetes || deployToKubernetes;
+        const namespace = configJson?.spec?.deployment?.kubernetes?.namespace || getConfig().integrations.kubernetesNamespace || 'opspilot';
+        const workloadName = projectSlug || configJson?.metadata?.slug || composeProjectName;
+        let port = 8000;
+        if (baseUrl) {
+            try {
+                const parsedPort = Number(new URL(baseUrl).port);
+                if (Number.isInteger(parsedPort) && parsedPort > 0) port = parsedPort;
+            } catch {
+                // Keep default port 8000
+            }
+        }
+        const k8sResult = await k8sFn({
+            namespace,
+            name: workloadName,
+            image: imageReference,
+            port,
+            replicas: 1
+        });
+        txResult = {
+            ...k8sResult,
+            deployment: {
+                health: k8sResult.rolloutOutput
+                    ? { healthy: k8sResult.status === 'success', target: 'kubernetes', namespace, deployment: workloadName, output: k8sResult.rolloutOutput }
+                    : null
+            }
+        };
+    } else {
+        txResult = await deployTxFn({
+            configPath,
+            tag,
+            environment,
+            projectName: composeProjectName,
+            baseUrl: baseUrl || undefined,
+            ...(healthCheck?.attempts ? { healthAttempts: healthCheck.attempts } : {}),
+            ...(healthCheck?.intervalMs ? { healthIntervalMs: healthCheck.intervalMs } : {}),
+            ...(healthCheck?.timeoutMs ? { healthTimeoutMs: healthCheck.timeoutMs } : {})
+        });
+    }
 
     await pool.query(
         `UPDATE deployments
@@ -242,6 +288,40 @@ async function handleDeployJob(pool, job, deps = {}) {
         throw new Error(txResult.error || `Deployment failed with status: ${txResult.status}`);
     }
 
+    if (configJson?.spec?.monitoring?.nagios?.postDeployCheck === true) {
+        const nagiosFn = deps.evaluateProjectNagiosHealth || evaluateProjectNagiosHealth;
+        try {
+            const nagiosResult = await nagiosFn({
+                project: { slug: projectSlug, config_json: configJson }
+            });
+            const mergedHealth = {
+                ...(txResult.deployment?.health || {}),
+                nagios: nagiosResult
+            };
+            await pool.query(
+                'UPDATE deployments SET health_result = $1::jsonb WHERE id = $2',
+                [JSON.stringify(redactSecrets(mergedHealth)), deploymentId]
+            );
+            const logLevel = nagiosResult.status === 'CRITICAL'
+                ? 'error'
+                : (['WARNING', 'UNKNOWN', 'UNAVAILABLE', 'NOT_CONFIGURED'].includes(nagiosResult.status) ? 'warn' : 'info');
+            await appendJobLog(pool, job.id, logLevel, 'nagios', nagiosResult.message);
+
+            if (nagiosResult.status === 'CRITICAL' && !nagiosResult.remediation?.enabled) {
+                await appendJobLog(
+                    pool,
+                    job.id,
+                    'warn',
+                    'nagios',
+                    'Automatic remediation is disabled; manual operator review required.'
+                );
+            }
+            txResult.nagiosHealth = nagiosResult;
+        } catch (nagiosErr) {
+            await appendJobLog(pool, job.id, 'warn', 'nagios', `Post-deploy Nagios check error (non-blocking): ${nagiosErr.message}`);
+        }
+    }
+
     await appendJobLog(pool, job.id, 'info', 'deploy', `Deployment succeeded: ${txResult.image}`);
     return txResult;
 }
@@ -255,6 +335,9 @@ async function handleRollbackJob(pool, job, deps = {}) {
         rollbackRecordId,
         rollbackId,
         deploymentId,
+        projectSlug,
+        configJson,
+        deploymentTarget = 'compose',
         configPath,
         previousImage,
         previousImageId,
@@ -263,15 +346,27 @@ async function handleRollbackJob(pool, job, deps = {}) {
         baseUrl
     } = job.payload;
 
-    await appendJobLog(pool, job.id, 'info', 'rollback', `Starting manual rollback to ${previousImage}`);
+    await appendJobLog(pool, job.id, 'info', 'rollback', `Starting manual ${deploymentTarget} rollback to ${previousImage}`);
 
-    const result = await rollbackFn({
-        configPath,
-        previousImage,
-        previousImageId,
-        projectName: composeProjectName,
-        baseUrl: baseUrl || undefined
-    });
+    let result;
+    if (deploymentTarget === 'kubernetes') {
+        const k8sRbFn = deps.rollbackKubernetesDeployment || rollbackKubernetesDeployment;
+        const namespace = configJson?.spec?.deployment?.kubernetes?.namespace || getConfig().integrations.kubernetesNamespace || 'opspilot';
+        const workloadName = projectSlug || configJson?.metadata?.slug || composeProjectName;
+        result = await k8sRbFn({
+            namespace,
+            deployment: workloadName,
+            previousImage
+        });
+    } else {
+        result = await rollbackFn({
+            configPath,
+            previousImage,
+            previousImageId,
+            projectName: composeProjectName,
+            baseUrl: baseUrl || undefined
+        });
+    }
 
     await pool.query(
         `INSERT INTO rollbacks (
@@ -396,7 +491,9 @@ async function handleInfraJob(pool, job, deps = {}) {
             }
             case 'jenkins': {
                 const fn = deps.triggerJenkinsJob || triggerJenkinsJob;
-                summary = await fn(target, options.parameters || {});
+                summary = await fn(target, options.parameters || {}, {
+                    trackBuild: options.trackBuild !== false
+                });
                 break;
             }
             default:

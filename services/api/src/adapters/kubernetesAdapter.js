@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { runSafeCommand } = require('./commandRunner');
 
@@ -19,6 +20,21 @@ function assertSafeName(value, label) {
 async function getKubernetesOverview({ namespace = null, execFileImpl } = {}) {
     if (namespace) {
         assertSafeName(namespace, 'namespace');
+    }
+
+    const kubeconfigPath = process.env.KUBECONFIG;
+    if (!execFileImpl && kubeconfigPath && !fs.existsSync(kubeconfigPath)) {
+        return {
+            configured: false,
+            available: false,
+            error: `Kubernetes kubeconfig not found at ${kubeconfigPath}.`,
+            namespaces: [],
+            deployments: [],
+            pods: [],
+            services: [],
+            configMaps: [],
+            secrets: []
+        };
     }
 
     try {
@@ -83,6 +99,7 @@ async function getKubernetesOverview({ namespace = null, execFileImpl } = {}) {
         }));
 
         return {
+            configured: true,
             available: true,
             namespaces,
             deployments,
@@ -92,9 +109,12 @@ async function getKubernetesOverview({ namespace = null, execFileImpl } = {}) {
             secrets
         };
     } catch (error) {
+        const msg = error.message || '';
+        const notConfigured = /kubeconfig|no configuration has been provided|ECONNREFUSED.*8080/i.test(msg) && !process.env.KUBECONFIG;
         return {
+            configured: !notConfigured,
             available: false,
-            error: error.message,
+            error: msg,
             namespaces: [],
             deployments: [],
             pods: [],
@@ -261,10 +281,158 @@ async function applyKubernetesWorkload({
     };
 }
 
+async function getCurrentDeploymentImage({ namespace, deployment, execFileImpl } = {}) {
+    assertSafeName(namespace, 'namespace');
+    assertSafeName(deployment, 'deployment');
+    try {
+        const out = await runSafeCommand(
+            'kubectl',
+            ['get', 'deployment', deployment, '-n', namespace, '-o', 'json'],
+            { timeoutMs: 10000, execFileImpl }
+        );
+        const parsed = JSON.parse(out.stdout || '{}');
+        const containers = parsed.spec?.template?.spec?.containers || [];
+        return containers[0]?.image || null;
+    } catch {
+        return null;
+    }
+}
+
+async function deployToKubernetes({
+    namespace = 'opspilot',
+    name,
+    image,
+    port = 8000,
+    replicas = 1,
+    execFileImpl,
+    spawnImpl = spawn
+} = {}) {
+    assertSafeName(namespace, 'namespace');
+    assertSafeName(name, 'deployment');
+
+    const startedAt = Date.now();
+    const previousImage = await getCurrentDeploymentImage({ namespace, deployment: name, execFileImpl });
+
+    try {
+        const applyResult = await applyKubernetesWorkload({
+            namespace,
+            name,
+            image,
+            port,
+            replicas,
+            spawnImpl
+        });
+        const rollout = await getRolloutStatus({ namespace, deployment: name, execFileImpl });
+        return {
+            status: 'success',
+            stage: 'completed',
+            image,
+            previousImage,
+            namespace,
+            deployment: name,
+            durationMs: Date.now() - startedAt,
+            deploymentInfo: applyResult,
+            rolloutOutput: rollout.output
+        };
+    } catch (error) {
+        if (previousImage && previousImage !== image) {
+            const rbStart = new Date().toISOString();
+            const rbStartMs = Date.now();
+            try {
+                const rb = await rollbackDeployment({ namespace, deployment: name, execFileImpl });
+                return {
+                    status: 'rolled_back',
+                    stage: 'rollback',
+                    image,
+                    previousImage,
+                    namespace,
+                    deployment: name,
+                    durationMs: Date.now() - startedAt,
+                    error: error.message,
+                    rollback: {
+                        outcome: 'rolled_back',
+                        targetImage: previousImage,
+                        durationMs: Date.now() - rbStartMs,
+                        startedAt: rbStart,
+                        completedAt: new Date().toISOString(),
+                        health: { healthy: true, output: rb.statusOutput }
+                    }
+                };
+            } catch (rbErr) {
+                return {
+                    status: 'rollback_failed',
+                    stage: 'rollback',
+                    image,
+                    previousImage,
+                    namespace,
+                    deployment: name,
+                    durationMs: Date.now() - startedAt,
+                    error: error.message,
+                    rollback: {
+                        outcome: 'rollback_failed',
+                        targetImage: previousImage,
+                        durationMs: Date.now() - rbStartMs,
+                        startedAt: rbStart,
+                        completedAt: new Date().toISOString(),
+                        error: rbErr.message
+                    }
+                };
+            }
+        }
+
+        return {
+            status: 'failed',
+            stage: 'deploying',
+            image,
+            previousImage,
+            namespace,
+            deployment: name,
+            durationMs: Date.now() - startedAt,
+            error: error.message
+        };
+    }
+}
+
+async function rollbackKubernetesDeployment({
+    namespace = 'opspilot',
+    deployment,
+    previousImage = null,
+    execFileImpl
+} = {}) {
+    assertSafeName(namespace, 'namespace');
+    assertSafeName(deployment, 'deployment');
+
+    const startedAt = new Date().toISOString();
+    const startMs = Date.now();
+    try {
+        const rb = await rollbackDeployment({ namespace, deployment, execFileImpl });
+        return {
+            outcome: 'rolled_back',
+            targetImage: previousImage,
+            durationMs: Date.now() - startMs,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            health: { healthy: true, output: rb.statusOutput }
+        };
+    } catch (error) {
+        return {
+            outcome: 'rollback_failed',
+            targetImage: previousImage,
+            durationMs: Date.now() - startMs,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            error: error.message
+        };
+    }
+}
+
 module.exports = {
     PROTECTED_NAMESPACES,
     getKubernetesOverview,
     getRolloutStatus,
     rollbackDeployment,
-    applyKubernetesWorkload
+    applyKubernetesWorkload,
+    getCurrentDeploymentImage,
+    deployToKubernetes,
+    rollbackKubernetesDeployment
 };

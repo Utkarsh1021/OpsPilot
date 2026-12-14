@@ -25,6 +25,7 @@ export function InfrastructurePage() {
   const [jenkins, setJenkins] = useState<any>(null);
   const [jenkinsLog, setJenkinsLog] = useState<{ jobName: string; log: string } | null>(null);
   const [jenkinsStages, setJenkinsStages] = useState<{ jobName: string; stages: any[] } | null>(null);
+  const [jenkinsBuildStatus, setJenkinsBuildStatus] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,7 +65,7 @@ export function InfrastructurePage() {
     else if (next === 'ansible') setTarget('infrastructure/ansible/playbooks/setup.yml');
     else if (next === 'puppet') setTarget('infrastructure/puppet/manifests/site.pp');
     else if (next === 'helm') setTarget('opspilot');
-    else if (next === 'jenkins') setTarget(jenkins?.jobs?.[0]?.name || 'opspilot-validation');
+    else if (next === 'jenkins') setTarget(jenkins?.jobs?.[0]?.name || 'OpsPilot-CI-CD');
   };
 
   const executeProvision = async () => {
@@ -121,6 +122,15 @@ export function InfrastructurePage() {
         notify('info', res.error || 'Pipeline stages not available for this job.');
       }
       setJenkinsStages({ jobName: res.jobName, stages: res.stages || [] });
+    } catch (err: any) {
+      notify('error', err.message);
+    }
+  };
+
+  const loadJenkinsBuildStatus = async (jobName: string) => {
+    try {
+      const res = await apiRequest<{ build: any }>(`/api/jenkins/jobs/${encodeURIComponent(jobName)}/status`);
+      setJenkinsBuildStatus(res.build);
     } catch (err: any) {
       notify('error', err.message);
     }
@@ -257,9 +267,34 @@ export function InfrastructurePage() {
       <SectionCard
         title="Jenkins CI/CD Integration"
         subtitle={jenkins?.url ? `Endpoint: ${jenkins.url}` : undefined}
-        actions={<StatusBadge status={jenkins?.available ? (jenkins.authenticated ? 'connected' : 'auth_required') : 'unavailable'} />}
+        actions={
+          <StatusBadge
+            status={
+              jenkins?.available
+                ? (jenkins.authenticated ? 'connected' : 'not_configured')
+                : (jenkins?.configured === false ? 'not_configured' : 'unavailable')
+            }
+          />
+        }
       >
-        {jenkins?.error && <p className="text-xs text-amber-600 dark:text-amber-400">{jenkins.error}</p>}
+        {jenkins?.error && <p className="mb-2 text-xs text-amber-600 dark:text-amber-400">{jenkins.error}</p>}
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-500">Known Pipelines:</span>
+          {['OpsPilot-CI-CD', 'OpsPilot-Feature-Validation'].map((pipelineName) => (
+            <button
+              key={pipelineName}
+              type="button"
+              onClick={() => {
+                setProvider('jenkins');
+                setAction('trigger');
+                setTarget(pipelineName);
+              }}
+              className="rounded-md border border-slate-300 px-2 py-0.5 font-mono text-[11px] hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+            >
+              {pipelineName}
+            </button>
+          ))}
+        </div>
         {jenkins?.jobs?.length > 0 ? (
           <div className="space-y-2">
             {jenkins.jobs.map((j: any) => (
@@ -267,6 +302,9 @@ export function InfrastructurePage() {
                 <span className="font-semibold">{j.name}</span>
                 <div className="flex items-center gap-3">
                   <StatusBadge status={j.lastBuild?.result || j.color} />
+                  <button onClick={() => loadJenkinsBuildStatus(j.name)} className="text-indigo-600 hover:underline dark:text-indigo-400">
+                    Build Status
+                  </button>
                   <button onClick={() => loadJenkinsStages(j.name)} className="text-indigo-600 hover:underline dark:text-indigo-400">
                     Stages
                   </button>
@@ -279,6 +317,15 @@ export function InfrastructurePage() {
           </div>
         ) : (
           <div className="text-xs text-slate-500">No Jenkins jobs listed (configure JENKINS_USER & JENKINS_API_TOKEN for authenticated API queries).</div>
+        )}
+        {jenkinsBuildStatus && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 p-2.5 text-xs dark:border-slate-800">
+            <span className="font-semibold">{jenkinsBuildStatus.jobName} #{jenkinsBuildStatus.buildNumber}</span>
+            <StatusBadge status={jenkinsBuildStatus.result || (jenkinsBuildStatus.building ? 'in_progress' : 'unknown')} />
+            {jenkinsBuildStatus.duration != null && (
+              <span className="text-slate-500">{Math.round(jenkinsBuildStatus.duration / 1000)}s</span>
+            )}
+          </div>
         )}
         {jenkinsStages && jenkinsStages.stages.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-2">

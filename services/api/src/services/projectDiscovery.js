@@ -147,12 +147,20 @@ function detectProjectFromSource(sourcePath) {
         }
     }
 
+    // Locate Jenkinsfile(s) in root or nested tree
+    const jenkinsfiles = filesInTree
+        .filter((f) => /^Jenkinsfile(?:\.[A-Za-z0-9_.-]+)?$/.test(path.basename(f.rel)))
+        .map((f) => path.posix.join(normalizedRootSource, f.rel));
+    const jenkinsfile = jenkinsfiles[0] || null;
+
     const detectedFiles = {
         dockerfile: dockerfileRel,
         composeFile,
         kubernetesDir,
         ansiblePlaybook,
         ansibleRole,
+        jenkinsfile,
+        jenkinsfiles,
         packageJson: hasAppFile('package.json'),
         packageLock: hasAppFile('package-lock.json') || hasRootFile('package-lock.json'),
         pnpmLock: hasAppFile('pnpm-lock.yaml') || hasRootFile('pnpm-lock.yaml'),
@@ -291,7 +299,15 @@ function detectProjectFromSource(sourcePath) {
                         }
                     }
                     : {})
-            }
+            },
+            ...(detectedFiles.jenkinsfile
+                ? {
+                    ci: {
+                        provider: 'jenkins',
+                        jenkinsfile: detectedFiles.jenkinsfile
+                    }
+                }
+                : {})
         }
     };
 

@@ -53,7 +53,7 @@ services:
       JENKINS_URL: ${JENKINS_URL:-http://host.docker.internal:8080}
       JENKINS_USER: ${JENKINS_USER:-}
       JENKINS_API_TOKEN: ${JENKINS_API_TOKEN:-}
-      NAGIOS_URL: ${NAGIOS_URL:-http://host.docker.internal:8082/nagios4/}
+      NAGIOS_URL: ${NAGIOS_URL:-http://nagios:8080/}
       NAGIOS_USER: ${NAGIOS_USER:-}
       NAGIOS_PASSWORD: ${NAGIOS_PASSWORD:-}
     ports:
@@ -94,9 +94,15 @@ services:
       JENKINS_URL: ${JENKINS_URL:-http://host.docker.internal:8080}
       JENKINS_USER: ${JENKINS_USER:-}
       JENKINS_API_TOKEN: ${JENKINS_API_TOKEN:-}
+      KUBECONFIG: ${WORKER_KUBECONFIG:-/app/.opspilot-host/kubeconfig}
+      KUBERNETES_NAMESPACE: ${KUBERNETES_NAMESPACE:-opspilot}
+      NAGIOS_URL: ${NAGIOS_URL:-http://nagios:8080/}
+      NAGIOS_USER: ${NAGIOS_USER:-}
+      NAGIOS_PASSWORD: ${NAGIOS_PASSWORD:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - opspilot_worker_state:/app/.opspilot
+      - ./.opspilot:/app/.opspilot-host:ro
       - opspilot_imported_projects:/app/apps/imported
     networks:
       - opspilot_platform_net
@@ -173,12 +179,41 @@ services:
           cpus: "0.5"
           memory: 512M
 
+  nagios:
+    build:
+      context: ./infrastructure/monitoring/nagios
+      dockerfile: Dockerfile
+    container_name: opspilot-platform-nagios
+    profiles: ["nagios"]
+    restart: unless-stopped
+    environment:
+      NAGIOS_USER: ${NAGIOS_USER:-opspilot_ro}
+      NAGIOS_PASSWORD: ${NAGIOS_PASSWORD:-}
+      NAGIOS_TIMEZONE: ${NAGIOS_TIMEZONE:-UTC}
+    volumes:
+      - ./infrastructure/monitoring/nagios/conf.d:/opt/nagios/etc/conf.d:ro
+      - opspilot_nagios_var:/opt/nagios/var
+    networks:
+      - opspilot_platform_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u \"${NAGIOS_USER:-opspilot_ro}:${NAGIOS_PASSWORD}\" http://127.0.0.1:8080/cgi-bin/statusjson.cgi?query=programstatus >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
 volumes:
   opspilot_platform_pgdata:
   opspilot_worker_state:
   opspilot_imported_projects:
   opspilot_prometheus_data:
   opspilot_grafana_data:
+  opspilot_nagios_var:
 
 networks:
   opspilot_platform_net:
